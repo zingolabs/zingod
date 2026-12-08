@@ -9,6 +9,7 @@ use bytes::Bytes;
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::BlockHash;
 use zingod_persistence::{OverlayView, SequenceRead, View};
+use zingod_primitives::types::HeightWalk;
 
 use crate::{
     project::{project, record_hash},
@@ -56,15 +57,11 @@ impl<V: SequenceRead> CompactBlockReader<OverlayView<V>> {
 /// above it
 /// - no `Iterator` impl (the caller routes a disk step to a read thread first)
 /// - `reader` held for the whole stream: durable records, layer and seam frozen
-/// - `next` `None` = spent
-/// - `last` = finalized height served, inclusive
 pub struct RangeCursor<V> {
     reader: CompactBlockReader<OverlayView<V>>,
     budget: usize,
     pools: Pools,
-    descending: bool,
-    next: Option<BlockHeight>,
-    last: BlockHeight,
+    walk: HeightWalk,
 }
 
 impl<V: View> std::fmt::Debug for RangeCursor<V> {
@@ -72,9 +69,7 @@ impl<V: View> std::fmt::Debug for RangeCursor<V> {
         f.debug_struct("RangeCursor")
             .field("reader", &self.reader)
             .field("pools", &self.pools)
-            .field("descending", &self.descending)
-            .field("next", &self.next)
-            .field("last", &self.last)
+            .field("walk", &self.walk)
             .finish_non_exhaustive()
     }
 }
@@ -106,30 +101,24 @@ impl<V: SequenceRead> RangeCursor<V> {
         pools: Pools,
         budget: usize,
     ) -> Result<Self, ServeError> {
-        let descending = start > end;
-        let (low, high) = if descending { (end, start) } else { (start, end) };
         let held = reader.view().tip().map(|held| held.height.min(tip));
-        let Some(top) = held.filter(|&top| low <= top) else {
-            return Err(ServeError::NotFound { height: low });
-        };
-        let high = high.min(top);
-        let (next, last) = if descending { (high, low) } else { (low, high) };
-
-        Ok(Self { reader, budget, pools, descending, next: Some(next), last })
+        let walk =
+            HeightWalk::new(start, end, held).map_err(|height| ServeError::NotFound { height })?;
+        Ok(Self { reader, budget, pools, walk })
     }
 
     /// Next chunk reads the files (a cold window faults: a read thread's step)
     pub fn next_touches_disk(&self) -> bool {
-        self.next.is_some_and(|next| Some(next) <= self.reader.durable())
+        self.walk.next().is_some_and(|next| Some(next) <= self.reader.durable())
     }
 
     /// Next wire chunk (framed records back to back, in walk order, projected to the cursor's
     /// pools), `None` once the range is spent
     pub fn next_chunk(&mut self) -> Option<Bytes> {
-        let height = self.next?;
+        let height = self.walk.next()?;
         if !self.next_touches_disk() {
             // layer: one record per chunk, projected on read
-            self.step_past(height);
+            self.walk.step_past(height);
             let record = self.reader.resident_block(height).unwrap_or_else(|| {
                 panic!("compact_block: layer holds every height above durable through its tip ({height})")
             });
@@ -137,22 +126,14 @@ impl<V: SequenceRead> RangeCursor<V> {
         }
 
         // descending: every height left sits in the files (the layer's went first)
-        let files_last = match self.descending {
-            false => self.reader.durable().map_or(self.last, |tip| tip.min(self.last)),
-            true => self.last,
+        let last = self.walk.last();
+        let files_last = match self.walk.descending() {
+            false => self.reader.durable().map_or(last, |tip| tip.min(last)),
+            true => last,
         };
         let (records, reached) = self.reader.range(height, files_last, self.budget);
-        self.step_past(reached);
+        self.walk.step_past(reached);
         Some(projected(&records, self.pools))
-    }
-
-    /// `next` = one past `reached` in walk order (`None` once `last` is served)
-    fn step_past(&mut self, reached: BlockHeight) {
-        self.next = match (reached == self.last, self.descending) {
-            (true, _) => None,
-            (false, false) => Some(reached + 1),
-            (false, true) => u32::from(reached).checked_sub(1).map(BlockHeight::from),
-        };
     }
 }
 
