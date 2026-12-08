@@ -23,7 +23,7 @@ already stores are asked of it ([architecture §1](../../book/src/contributors/a
 | `GetMempoolTx`, `GetMempoolStream`                      | chain view [mempool](../../book/src/contributors/architecture.md#5-the-mempool-view): listed by a trusted validator, admitted by a peer quorum, or our own accepted send |
 | `GetLightdInfo`                                         | the served `GrpcSnapshot`: its tip, the verified best, the upgrade schedule (no validator call)                                                |
 | `GetBlockRangeNullifiers` *(deprecated, TODO: REMOVE)*  | compact-block index, re-projected to nullifiers                                                                                                |
-| `GetTaddressTxids` *(deprecated, TODO: REMOVE)*         | as `GetTaddressTransactions`                                                                                                                   |
+| `GetTaddressTxids` *(deprecated, kept)*                 | as `GetTaddressTransactions`                                                                                                                   |
 
 - "The validator" = the traffic balancer over every `[[trusted_validators]]` entry. An absent
   answer is asked of the next validator (a lagging one may lack a just-mined transaction):
@@ -35,7 +35,7 @@ already stores are asked of it ([architecture §1](../../book/src/contributors/a
 - `SendTransaction` rejections: zebrad's `-1` answers that judge the transaction count as
   rejections; its other `-1`s (queue full, mempool disabled) do not.
 - Why the deprecated rows exist:
-  [client-requirements.md](../../book/src/contributors/client-requirements.md#two-deprecated-methods-served-until-pepper-sync-moves-off-them).
+  [client-requirements.md](../../book/src/contributors/client-requirements.md#two-deprecated-methods-pepper-sync-still-calls).
 
 ## RouteDeps
 

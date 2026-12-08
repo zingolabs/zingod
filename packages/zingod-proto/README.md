@@ -41,9 +41,10 @@ proto/zebra_indexer.proto         zebra's indexer.proto + GetBlockRange
 ```
 
 Local edits to upstream `service.proto`: `Ping` / `Duration` / `PingResponse`
-and `GetBlockNullifiers` removed; `GetBlockRangeNullifiers` and
-`GetTaddressTxids` marked deprecated and TODO: REMOVE (served only while
-pepper-sync calls them — see [the book](../../book/src/wallets/methods.md#deprecated-and-unsupported)).
+and `GetBlockNullifiers` removed; `GetBlockRangeNullifiers` marked deprecated and
+TODO: REMOVE (served only while wallets call it); `GetTaddressTxids` marked
+`option deprecated = true` and kept — see
+[the book](../../book/src/wallets/methods.md#deprecated-and-unsupported).
 
 ## Generation
 

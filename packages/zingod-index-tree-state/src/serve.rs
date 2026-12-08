@@ -58,9 +58,9 @@ impl<V: SequenceRead> TreeStateReader<V> {
             .collect()
     }
 
-    /// `pool`'s serialized tree at `sizes`, the form both clients parse (`None` = corrupt)
+    /// `pool`'s serialized tree at `sizes`, the form wallets parse (`None` = corrupt)
     ///
-    /// - `read_commitment_tree` on the other end (`pepper-sync/src/witness.rs:313-372`), so
+    /// - `read_commitment_tree` on the wallet's end (lightwalletd's `TreeState` encoding), so
     ///   `write_commitment_tree` here, not a frontier encoding
     fn pool_tree(&self, pool: ShieldedPool, sizes: TreeSizes) -> Option<CommitmentTreeBytes> {
         let size = u64::from(sizes.get(pool).get());

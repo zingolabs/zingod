@@ -93,7 +93,7 @@ impl Method {
             GetLatestBlock => (One, None),
             GetBlock => (One, Some(CompactBlock)),
             GetBlockRange => (Stream, Some(CompactBlock)),
-            // TODO: REMOVE — deprecated alias of `GetBlockRange` (pepper-sync still calls it)
+            // TODO: REMOVE — deprecated alias of `GetBlockRange` (wallets still call it)
             GetBlockRangeNullifiers => (Stream, Some(CompactBlock)),
             GetTreeState => (One, Some(TreeState)),
             GetLatestTreeState => (One, Some(TreeState)),
@@ -105,7 +105,7 @@ impl Method {
             // index names the txs, a validator holds the bytes
             // (`book/src/contributors/architecture.md` §1)
             GetTaddressTransactions => (Stream, Some(TransparentAddress)),
-            // TODO: REMOVE — deprecated alias of `GetTaddressTransactions` (pepper-sync calls it)
+            // deprecated alias of `GetTaddressTransactions`, kept (wallets still call it)
             GetTaddressTxids => (Stream, Some(TransparentAddress)),
             // one random entry per attempt, watched until it spreads
             // (`book/src/contributors/architecture.md` §6)

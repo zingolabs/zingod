@@ -442,7 +442,6 @@ mod tests {
             service::RawTransaction { data: first_raw.into(), height: 2 },
             service::RawTransaction { data: second_raw.into(), height: 3 },
         ];
-        // TODO: REMOVE the `GetTaddressTxids` row with the deprecated alias
         for method in [Method::GetTaddressTransactions, Method::GetTaddressTxids] {
             let response = router.call(framed_request(method, filter.encode_to_vec().into())).await;
 
@@ -505,7 +504,6 @@ mod tests {
                 pool_types: Vec::new(),
             });
             let filter = service::TransparentAddressBlockFilter { address: address.clone(), range };
-            // TODO: REMOVE the `GetTaddressTxids` row with the deprecated alias
             let every_method = [
                 (Method::GetTaddressBalance, address_list.encode_to_vec()),
                 (Method::GetTaddressBalanceStream, one_address.encode_to_vec()),

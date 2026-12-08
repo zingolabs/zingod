@@ -84,7 +84,7 @@ impl<V: SequenceRead> RangeCursor<V> {
     ///
     /// - `start > end` = descending, top down (proto: "decreasing height order")
     /// - top past `tip` = clamped, never refused (a wallet asking past the tip wants what exists)
-    /// - no length cap (pepper-sync asks a whole shard)
+    /// - no length cap (a wallet may ask a whole shard)
     /// - work bounded per window
     /// - no read here (the first file window = the cursor's first blocking step)
     pub fn new(

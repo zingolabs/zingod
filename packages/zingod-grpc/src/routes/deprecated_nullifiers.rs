@@ -2,10 +2,10 @@
 
 // =================================================================================================
 // !!! TODO: REMOVE THIS MODULE (deprecated `GetBlockRangeNullifiers`)
-// !!! - Served only for pepper-sync (still calls it)
+// !!! - Served as lightwalletd serves it (wallets still call it)
 // !!! - not part of Zingod's supported surface
-// !!! - Delete with its `Method` variant + arms and its proto rpc once pepper-sync
-// !!!   requests `GetBlockRange` with `poolTypes`
+// !!! - Delete with its `Method` variant + arms and its proto rpc once wallets request
+// !!!   `GetBlockRange` with `poolTypes`
 // =================================================================================================
 
 use bytes::Bytes;

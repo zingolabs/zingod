@@ -240,8 +240,8 @@ service CompactTxStreamer {
     // otherwise blocks are returned in decreasing height order.
     rpc GetBlockRange(BlockRange) returns (stream CompactBlock) {}
 
-    // !!! TODO: REMOVE THIS. DEPRECATED. Served by Zaino only because pepper-sync still calls it;
-    // !!! delete once pepper-sync requests `GetBlockRange` with `poolTypes` instead.
+    // !!! TODO: REMOVE THIS. DEPRECATED. Served by Zingod only because wallets still call it;
+    // !!! delete once they request `GetBlockRange` with `poolTypes` instead.
     //
     // Return a stream of compact blocks for the specified range, where each
     // block contains only nullifier information for the shielded pools
@@ -263,9 +263,6 @@ service CompactTxStreamer {
     // Submit the given transaction to the Zcash network
     rpc SendTransaction(RawTransaction) returns (SendResponse) {}
 
-    // !!! TODO: REMOVE THIS. DEPRECATED. Served by Zaino only because pepper-sync still calls it;
-    // !!! delete once pepper-sync calls `GetTaddressTransactions` (same request, same response).
-    //
     // Return RawTransactions that match the given transparent address filter.
     //
     // Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
