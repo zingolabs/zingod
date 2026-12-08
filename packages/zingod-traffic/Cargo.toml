@@ -10,6 +10,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# `TrafficBalancer::raw_block` (light client protocol v2 `GetBlock`)
+lcp-v2 = ["zingod-source/lcp-v2"]
 # `testing::MockPeerSet`
 testing = ["zingod-source/testing"]
 

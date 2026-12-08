@@ -214,6 +214,23 @@ impl<S: ChainDataSource> TrafficBalancer<S> {
         self.block_by(urgency, Route::Any, send).await
     }
 
+    /// `hash`'s consensus bytes from any member, pending until one serves them (rounds retried, drop
+    /// = abandon; unchecked: the caller decodes and checks)
+    #[cfg(feature = "lcp-v2")]
+    pub async fn raw_block(&self, hash: BlockHash, urgency: Urgency) -> Answered<Vec<u8>> {
+        let shared = Arc::clone(&self.shared);
+        let send = move |member| match member {
+            MemberId::TrustedValidator(validator) => {
+                let source = Arc::clone(&shared.trusted[validator.get()]);
+                async move { source.get_raw_block_by_hash(hash).await }.boxed()
+            }
+            MemberId::Peers => {
+                shared.peers().block_bytes(hash).map_err(QueryError::NonDomain).boxed()
+            }
+        };
+        self.block_by(urgency, Route::Any, send).await
+    }
+
     /// `hash`'s block bytes from the peer set, pending until a peer serves them (`None` = no peer
     /// set: `[p2p]` off)
     pub async fn peer_block_bytes(&self, hash: BlockHash) -> Option<Answered<Vec<u8>>> {
