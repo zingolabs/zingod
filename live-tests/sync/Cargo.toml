@@ -1,6 +1,7 @@
 # Standalone workspace, not a member of the root one or of `live-tests`
 #
-# - Links no Zingod production code: drives zingod out-of-process (a pod) over gRPC + JSON-RPC
+# - Links no Zingod logic: drives zingod out-of-process (a pod) over gRPC + JSON-RPC
+# - `zingod-proto` = only repo crate linked (generated wire types + client)
 # - Its tree (ztest + its cluster clients) stays out of every production lock
 [workspace]
 members = ["."]
@@ -8,7 +9,7 @@ resolver = "2"
 
 [package]
 name = "sync"
-description = "Chain-sync profiles with Zingod as the system under test: zingod builds its index to the mainnet tip, then each index is held to zebra. Each is a `#[ztest::sync_test]` launched via `ztest sync start`."
+description = "Chain-sync profiles with Zingod as the system under test: zingod builds its index over a restored mainnet chain (frozen on its snapshot, or followed to the live tip), then each index is held to zebra. Each is a `#[ztest::sync_test]` launched via `ztest sync start`."
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
@@ -20,4 +21,7 @@ ztest = "0.2.0"
 tokio = { version = "1.38", features = ["full"] }
 serde_json = "1.0"
 anyhow = "1.0.104"
-tonic = { version = "0.14", default-features = false }
+async-trait = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+reqwest = { version = "0.12", default-features = false }
+zingod-proto = { path = "../../packages/zingod-proto", features = ["lightclient-v2"] }
