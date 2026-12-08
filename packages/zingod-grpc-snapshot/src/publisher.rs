@@ -36,17 +36,29 @@ pub enum GrpcSnapshotError {
 /// Reader's end: one load per request or stream, never `None` (seq 0 stored at `new`)
 pub struct GrpcSnapshots<V> {
     current: Arc<ArcSwap<GrpcSnapshot<V>>>,
+    #[cfg(feature = "lcp-v2")]
+    published: watch::Receiver<()>,
 }
 
 impl<V> Clone for GrpcSnapshots<V> {
     fn clone(&self) -> Self {
-        Self { current: Arc::clone(&self.current) }
+        Self {
+            current: Arc::clone(&self.current),
+            #[cfg(feature = "lcp-v2")]
+            published: self.published.clone(),
+        }
     }
 }
 
 impl<V> GrpcSnapshots<V> {
     pub fn load(&self) -> Arc<GrpcSnapshot<V>> {
         self.current.load_full()
+    }
+
+    /// Changes once per publish, after its store (`Err` = the publisher stopped)
+    #[cfg(feature = "lcp-v2")]
+    pub fn published(&self) -> watch::Receiver<()> {
+        self.published.clone()
     }
 }
 
@@ -92,7 +104,11 @@ impl<V> Core<V> {
     }
 
     pub(crate) fn handle(&self) -> GrpcSnapshots<V> {
-        GrpcSnapshots { current: Arc::clone(&self.current) }
+        GrpcSnapshots {
+            current: Arc::clone(&self.current),
+            #[cfg(feature = "lcp-v2")]
+            published: self.wake.subscribe(),
+        }
     }
 
     /// One publish: open → store → seal (G5), then wake the tails

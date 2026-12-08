@@ -10,6 +10,8 @@ license.workspace = true
 description = "One published GrpcSnapshot of what Zingod serves: chain, indexes, mempool, validators"
 
 [features]
+# `GrpcSnapshots::published` (light client protocol v2 `StreamTip`)
+lcp-v2 = []
 # `GrpcSnapshots::fixed`
 testing = []
 
