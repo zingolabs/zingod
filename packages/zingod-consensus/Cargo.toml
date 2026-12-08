@@ -1,0 +1,21 @@
+[package]
+name = "zingod-consensus"
+publish.workspace = true
+description = "Zcash consensus commitment math: ZIP 221 history tree nodes, ZIP 244 block commitments."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[dependencies]
+blake2b_simd = "1"
+primitive-types = { version = "0.12", default-features = false }
+zcash_history = "0.6"
+zcash_protocol.workspace = true
+zingod-primitives.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
