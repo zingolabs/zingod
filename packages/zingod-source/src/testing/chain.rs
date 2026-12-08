@@ -18,6 +18,7 @@ use zingod_primitives::types::{
 };
 
 use super::build::{BlockBuilder, Planned, Spend, TxBuilder};
+use super::commitments::Committed;
 use super::ledger::{Ledger, Refused, Unmined};
 use super::mint::{self, At};
 use super::upgrades::all_at;
@@ -61,6 +62,7 @@ struct Mined {
     raw: Vec<u8>,
     fees: BlockFees,
     cumulative_work: u128,
+    committed: Committed,
 }
 
 impl MockChain {
@@ -361,6 +363,13 @@ impl MockChain {
         let mut nonce = [0u8; 32];
         nonce[..8].copy_from_slice(&self.header_nonces.to_le_bytes());
         self.header_nonces += 1;
+        // header field as consensus fills it (`commitments.rs`)
+        let upgrades = &self.schedule.upgrades;
+        let below = parent.map(|parent| self.mined(parent.hash).committed.clone());
+        let transactions: Vec<Transaction> = minted.iter().map(|(tx, _)| tx.clone()).collect();
+        let committed = below.unwrap_or_else(Committed::empty).appended(&transactions);
+        let raw_transactions: Vec<&[u8]> = minted.iter().map(|(_, raw)| &raw[..]).collect();
+        let commitment = committed.commitment(upgrades, height, &raw_transactions);
         let mut header = DecodedHeader {
             hash: BlockHash([0; 32]),
             version: 4,
@@ -368,12 +377,13 @@ impl MockChain {
             height,
             time,
             merkle_root: MerkleRoot::of_txids(&txids).expect("txids distinct (M3)"),
-            block_commitments: BlockCommitments([0; 32]),
+            block_commitments: BlockCommitments(commitment),
             bits,
             nonce,
             solution: EquihashSolution::Regtest([0u8; 36]),
         };
         header.hash = header_hash(&header);
+        let committed = committed.with_leaf(upgrades, &header, &transactions);
 
         // header ‖ CompactSize(count) ‖ each transaction (the block held = their decode)
         let mut raw = encode_header(&header);
@@ -394,7 +404,7 @@ impl MockChain {
             parent_work.checked_add(bits.work()).expect("cumulative work past u128");
         let at = BlockRef { hash: header.hash, height };
         let fees = BlockFees { height, hash: at.hash, fees };
-        let mined = Mined { block: Arc::new(block), raw, fees, cumulative_work };
+        let mined = Mined { block: Arc::new(block), raw, fees, cumulative_work, committed };
         assert!(self.blocks.insert(at.hash, mined).is_none(), "{} mined twice", at.hash);
         if parent.is_some() && cumulative_work > self.mined(self.best).cumulative_work {
             let old = std::mem::replace(&mut self.best, at.hash);

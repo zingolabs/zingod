@@ -124,6 +124,18 @@ fees, mempool and validators from. Every transaction is real consensus bytes wri
 librustzcash; every block handed out is `decode_block` of its own bytes and passes Zingod's own
 checks.
 
+Every header's commitment field is filled as consensus fills it: the Sapling root below
+Heartwood, ZIP 221's history root from Heartwood, ZIP 244's `hashBlockCommitments` from NU5
+(`testing/commitments.rs`: real note commitment trees and `zingod-consensus`'s history nodes,
+kept per block so a branch commits to its own parent's state).
+
+With the `verification` feature (off by default; it brings `lcp-v2`), `decode_block` also
+attaches `Block::auth()`: the header as
+mined, each transaction's ZIP 244 / ZIP 229 txid digest tree nodes (none for version 4 and
+earlier), and the block's `hashAuthDataRoot`. Each node set is recombined into its txid before
+the block is returned; a set that does not reproduce it is `DecodeError::Digests`. Without the
+feature, decoding hashes no digest tree.
+
 ```rust,ignore
 use zingod_source::testing::{all_at, commitment, h, nullifier, p2pkh, Ledger, MockChain, Unmined};
 use zcash_protocol::ShieldedPool;

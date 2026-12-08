@@ -18,6 +18,9 @@ use zingod_primitives::types::{
     TransparentOutput,
 };
 
+#[cfg(feature = "lcp-v2")]
+use zingod_primitives::types::{FullCiphertexts, NoteCiphertexts};
+
 use crate::{FailureMode, NonDomainError, QueryError};
 
 type OrchardBytes = orchard::BundleBytes<orchard::bundle::Authorized, ZatBalance>;
@@ -45,6 +48,9 @@ pub enum DecodeError {
     Difficulty(#[from] CompactDifficultyError),
     #[error("expiry height {0} above ZIP-203's 499999999")]
     ExpiryHeight(u32),
+    #[cfg(feature = "verification")]
+    #[error("transaction {0}: its digest nodes do not recombine to its txid")]
+    Digests(TxId),
 }
 
 /// ZIP-203: `nExpiryHeight` ≤ this, or the transaction is invalid on its own
@@ -78,9 +84,13 @@ pub(crate) fn decode_block_with_spans(
     if !coinbase.transparent_bundle().is_some_and(|bundle| bundle.is_coinbase()) {
         return Err(DecodeError::NoCoinbase);
     }
-    let header = block_header(&header, coinbase)?;
-    let transactions = transactions.iter().map(transaction).collect::<Result<Vec<_>, _>>()?;
-    Ok((Block::new(header, transactions), spans))
+    let block = Block::new(
+        block_header(&header, coinbase)?,
+        transactions.iter().map(transaction).collect::<Result<Vec<_>, _>>()?,
+    );
+    #[cfg(feature = "verification")]
+    let block = block.with_auth(crate::auth::block_auth(header.as_bytes(), &transactions)?);
+    Ok((block, spans))
 }
 
 /// What submission checks before any push, from the bytes alone (a peer answers a push with
@@ -88,11 +98,13 @@ pub(crate) fn decode_block_with_spans(
 ///
 /// - `expiry_height` `None` = never expires (0 on the wire, or pre-Overwinter)
 /// - `branch` = v5+'s embedded consensus branch id (earlier versions carry none)
+/// - `logical_actions` = ZIP 317's (what its conventional fee prices)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prepared {
     pub txid: TxId,
     pub expiry_height: Option<BlockHeight>,
     pub branch: Option<BranchId>,
+    pub logical_actions: u32,
 }
 
 pub fn prepare_transaction(raw: &[u8]) -> Result<Prepared, DecodeError> {
@@ -116,7 +128,36 @@ fn prepared(tx: &CompressedTransaction) -> Result<Prepared, DecodeError> {
         txid: tx.txid(),
         expiry_height: (expiry != 0).then(|| BlockHeight::from(expiry)),
         branch: embeds_branch.then(|| tx.consensus_branch_id()),
+        logical_actions: logical_actions(tx),
     })
+}
+
+/// ZIP 317 `logical_actions` through Revision 1 (Ironwood): transparent by `tx_in` / `tx_out`
+/// bytes (librustzcash's own encoding of each), Sprout 2 per JoinSplit, Sapling max(spends,
+/// outputs), one per Orchard + Ironwood action
+fn logical_actions(tx: &CompressedTransaction) -> u32 {
+    const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
+    const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
+
+    let (mut tx_in, mut tx_out) = (Vec::new(), Vec::new());
+    if let Some(bundle) = tx.transparent_bundle() {
+        for input in &bundle.vin {
+            input.write(&mut tx_in).expect("a Vec takes every write");
+        }
+        for output in &bundle.vout {
+            output.write(&mut tx_out).expect("a Vec takes every write");
+        }
+    }
+    let inputs = tx_in.len().div_ceil(P2PKH_STANDARD_INPUT_SIZE);
+    let outputs = tx_out.len().div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
+    let sprout = 2 * tx.sprout_bundle().map_or(0, |bundle| bundle.joinsplits.len());
+    let sapling = tx
+        .sapling_bundle()
+        .map_or(0, |bundle| bundle.shielded_spends().len().max(bundle.shielded_outputs().len()));
+    let orchard = tx.orchard_bundle().map_or(0, |bundle| bundle.actions().len());
+    let ironwood = tx.ironwood_bundle().map_or(0, |bundle| bundle.actions().len());
+    // each item = bytes of the transaction: the sum fits wherever the bytes did
+    u32::try_from(inputs.max(outputs) + sprout + sapling + orchard + ironwood).unwrap_or(u32::MAX)
 }
 
 /// One standalone transaction's bytes (mempool: no block, so no position) → [`Transaction`]
@@ -130,6 +171,52 @@ where
     E: std::fmt::Debug + std::fmt::Display,
 {
     decode_block(raw).map_err(|e| NonDomainError::from_cause(FailureMode::Parse, e).into())
+}
+
+/// [`decode_block`] + each transaction's [`FullCiphertexts`] (light client protocol v2 `Block`)
+#[cfg(feature = "lcp-v2")]
+pub fn decode_full_block(raw: &[u8]) -> Result<(Block, Vec<FullCiphertexts>), DecodeError> {
+    let (block, spans) = decode_block_with_spans(raw)?;
+    let full = spans.into_iter().map(|span| read_whole(&raw[span]).map(|tx| ciphertexts(&tx)));
+    Ok((block, full.collect::<Result<_, _>>()?))
+}
+
+/// [`decode_transaction`] + its [`FullCiphertexts`] (light client protocol v2 `mempool_add`)
+#[cfg(feature = "lcp-v2")]
+pub fn decode_full_transaction(raw: &[u8]) -> Result<(Transaction, FullCiphertexts), DecodeError> {
+    let tx = read_whole(raw)?;
+    Ok((transaction(&tx)?, ciphertexts(&tx)))
+}
+
+/// Per pool, bundle order: what [`sapling`] and [`orchard_shaped`] cut to compact
+#[cfg(feature = "lcp-v2")]
+fn ciphertexts(tx: &CompressedTransaction) -> FullCiphertexts {
+    let sapling = tx.sapling_bundle().map_or_else(Vec::new, |bundle| {
+        let outputs = bundle.shielded_outputs().iter();
+        let output = outputs.map(|output| NoteCiphertexts {
+            enc_ciphertext: output.enc_ciphertext().to_vec(),
+            cv: output.cv().to_bytes(),
+            out_ciphertext: output.out_ciphertext().to_vec(),
+        });
+        output.collect()
+    });
+    let orchard_shaped = |bundle: Option<&OrchardBytes>| {
+        let actions = bundle.map(|bundle| bundle.actions().iter()).into_iter().flatten();
+        let action = actions.map(|action| {
+            let note = action.encrypted_note();
+            NoteCiphertexts {
+                enc_ciphertext: note.enc_ciphertext.0.to_vec(),
+                cv: action.cv_net().to_bytes(),
+                out_ciphertext: note.out_ciphertext.to_vec(),
+            }
+        });
+        action.collect()
+    };
+    FullCiphertexts {
+        sapling,
+        orchard: orchard_shaped(tx.orchard_bundle()),
+        ironwood: orchard_shaped(tx.ironwood_bundle()),
+    }
 }
 
 /// - Branch id = read from the tx itself for v5+
@@ -350,6 +437,43 @@ mod tests {
             matches!(padded_block, Err(DecodeError::Trailing(1))),
             "block + 1 byte: {padded_block:?}"
         );
+    }
+
+    /// ZIP 317 logical actions off real bytes (an input with an empty script sig = 41 bytes, a
+    /// P2PKH output = 34):
+    /// - transparent = max(ceil(tx_in bytes / 150), ceil(tx_out bytes / 34))
+    /// - Sapling max(spends, outputs) + 1 per Orchard action + 1 per Ironwood action
+    /// - 2 per JoinSplit
+    #[test]
+    fn logical_actions_are_zip_317s_per_pool_contributions() {
+        use zcash_transparent::bundle::OutPoint;
+
+        use crate::testing::{p2pkh, raw_transparent, MockChain};
+
+        let alice = p2pkh([0xaa; 20]);
+        let spends: Vec<OutPoint> = (1..=8).map(|n| OutPoint::new([n; 32], 0)).collect();
+        let mut chain = MockChain::regtest();
+        let funded = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 50_000)));
+        let coin = chain.output(funded, 0, 0);
+        let shielded = chain.submit(|t| {
+            let t = t.sapling_spend(1).sapling_output(1).sapling_output(2);
+            t.orchard_action(2, 3).ironwood_action(3, 4)
+        });
+        let joinsplit = chain.submit(|t| t.spend(coin).sprout_balance(-40_000));
+        #[rustfmt::skip]
+        let cases: [(&str, Vec<u8>, u32); 7] = [
+            ("nothing",                          raw_transaction(1, 0).1,                                     0),
+            ("1 input, 1 output",                raw_transparent(&spends[..1], &[(&alice, 1)]).1,             1),
+            ("1 input, 2 outputs (68 bytes)",    raw_transparent(&spends[..1], &[(&alice, 1); 2]).1,          2),
+            ("4 inputs (164 bytes), 1 output",   raw_transparent(&spends[..4], &[(&alice, 1)]).1,             2),
+            ("8 inputs (328 bytes), 2 outputs",  raw_transparent(&spends, &[(&alice, 1); 2]).1,               3),
+            ("Sapling 1 + 2, Orchard 1, Ironwood 1", chain.tx_bytes(shielded).expect("held").to_vec(),        4),
+            ("1 input, one JoinSplit",           chain.tx_bytes(joinsplit).expect("held").to_vec(),           3),
+        ];
+        for (case, raw, logical_actions) in cases {
+            let prepared = prepare_transaction(&raw).expect("decodes");
+            assert_eq!(prepared.logical_actions, logical_actions, "{case}");
+        }
     }
 
     /// Mainnet 2,000,000: each cut = the bytes librustzcash's own reader consumes for that tx

@@ -243,17 +243,32 @@ fn read_metadata(
 /// Headers per `getblockheader` batch (~3 KB hex each: ~1.5 MB reply)
 const LINK_BATCH_CALLS: usize = 500;
 
-impl crate::ChainDataSource for ZcashLegacyRpcClient {
-    async fn get_block_by_hash(
-        &self,
-        hash: BlockHash,
-    ) -> Result<Block, QueryError<GetBlockByHashError>> {
+impl ZcashLegacyRpcClient {
+    /// `getblock <hash> 0`: the block's consensus bytes
+    async fn raw_block(&self, hash: BlockHash) -> Result<Vec<u8>, QueryError<GetBlockByHashError>> {
         let params = vec![hash.to_string().into(), 0.into()];
         let absent =
             |error: &RpcError| not_found(error).then_some(GetBlockByHashError::NotFound(hash));
         let json::HexBytes(raw) =
             self.rpc.call("getblock", params).await.map_err(|error| classify(error, absent))?;
-        decode::served_block(&raw)
+        Ok(raw)
+    }
+}
+
+impl crate::ChainDataSource for ZcashLegacyRpcClient {
+    async fn get_block_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> Result<Block, QueryError<GetBlockByHashError>> {
+        decode::served_block(&self.raw_block(hash).await?)
+    }
+
+    #[cfg(feature = "lcp-v2")]
+    async fn get_raw_block_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> Result<Vec<u8>, QueryError<GetBlockByHashError>> {
+        self.raw_block(hash).await
     }
 
     async fn get_blocks_by_height(

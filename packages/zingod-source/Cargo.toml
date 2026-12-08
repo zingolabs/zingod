@@ -32,10 +32,29 @@ sapling-crypto = { workspace = true, optional = true }
 redjubjub = { version = "0.9", optional = true }
 nonempty = { version = "0.11", optional = true }
 zcash_script = { workspace = true, optional = true }
+blake2b_simd = { version = "1", optional = true }
+incrementalmerkletree = { workspace = true, optional = true }
+zingod-consensus = { workspace = true, optional = true }
 
 [features]
+# light client protocol v2: full output fields (`decode_full_block`), raw blocks by hash
+lcp-v2 = ["zingod-primitives/lcp-v2"]
+# each decoded block's verification data (`Block::auth`), recombined to its txids while decoding
+verification = [
+    "lcp-v2",
+    "zingod-primitives/verification",
+    "dep:blake2b_simd",
+    "dep:zingod-consensus",
+]
 # `testing::{MockChain, MockValidator}`: regtest chains of real consensus bytes, served over JSON-RPC
-testing = ["dep:sapling-crypto", "dep:redjubjub", "dep:nonempty", "dep:zcash_script"]
+testing = [
+    "dep:sapling-crypto",
+    "dep:redjubjub",
+    "dep:nonempty",
+    "dep:zcash_script",
+    "dep:incrementalmerkletree",
+    "dep:zingod-consensus",
+]
 
 [dev-dependencies]
 proptest.workspace = true

@@ -28,7 +28,8 @@ fn genesis_header_bytes_are_pinned_field_by_field() {
         ("version",           "04000000".to_owned()),
         ("prev_hash",         zeros.clone()),
         ("merkle_root",       "8fd4dec6203afc91016e177642dc163ecb0dfe49f4182040be3c717428ddaee4".into()),
-        ("block_commitments", zeros.clone()),
+        // below Heartwood: hashFinalSaplingRoot, here the empty Sapling tree's
+        ("block_commitments", "fbc2f4300c01f0b7820d00e3347c8da4ee614674376cbc45359daa54f9b5493e".into()),
         ("time",              "00f15365".into()),
         ("bits",              "0f0f0f20".into()),
         ("nonce",             zeros),

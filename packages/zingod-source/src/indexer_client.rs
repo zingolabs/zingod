@@ -192,6 +192,31 @@ impl ChainDataSource for ZebraIndexerGrpcClient {
         .await
     }
 
+    #[cfg(feature = "lcp-v2")]
+    async fn get_raw_block_by_hash(
+        &self,
+        hash: BlockHash,
+    ) -> Result<Vec<u8>, QueryError<GetBlockByHashError>> {
+        self.measured("GetBlock", async {
+            let mut display = hash.0;
+            display.reverse();
+            let request = BlockRequest { hash_or_height: display.to_vec() };
+            let mut zebra_indexer = self.zebra_indexer();
+            match self.within(zebra_indexer.get_block(request)).await? {
+                Ok(block) => {
+                    let block = block.into_inner();
+                    self.rpc.rpc.received(block.data.len());
+                    Ok(block.data.to_vec())
+                }
+                Err(status) if status.code() == Code::NotFound => {
+                    Err(QueryError::Domain(GetBlockByHashError::NotFound(hash)))
+                }
+                Err(status) => Err(QueryError::NonDomain(failed(status))),
+            }
+        })
+        .await
+    }
+
     async fn get_blocks_by_height(
         &self,
         heights: &[BlockHeight],

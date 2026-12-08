@@ -6,6 +6,7 @@
 
 mod build;
 mod chain;
+mod commitments;
 pub mod fixtures;
 mod ledger;
 mod mint;

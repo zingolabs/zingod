@@ -6,6 +6,8 @@
 //! - Both decode blocks once, from consensus bytes
 //! - Which validator answers = `zingod-traffic`'s
 
+#[cfg(feature = "verification")]
+mod auth;
 mod blockchain_info;
 mod chain_data_source;
 mod decode;
@@ -26,13 +28,15 @@ pub use blockchain_info::{BlockchainInfo, ScheduleError};
 pub use chain_data_source::{
     BlockLink, BlockLinks, ChainDataSource, GetAtHeightError, GetBlockByHashError,
     GetMempoolListingError, GetRawMempoolTransactionError, GetTransactionError, MempoolListed,
-    MetadataReading, PollReading, RawMempoolTransactions, SendRawTransactionError, Telemetry,
-    TransactionResponse,
+    MetadataReading, PollReading, RawMempoolTransactions, RejectionCause, SendRawTransactionError,
+    Telemetry, TransactionResponse,
 };
 pub use decode::{
     decode_block, decode_prepared, decode_transaction, mined_transaction, prepare_transaction,
     DecodeError, Prepared,
 };
+#[cfg(feature = "lcp-v2")]
+pub use decode::{decode_full_block, decode_full_transaction};
 pub use endpoint::{Auth, Endpoint, EndpointError, LinkLimits, Reach, Timeouts};
 pub use error::{FailureMode, NonDomainError, QueryError};
 pub use indexer_client::ZebraIndexerGrpcClient;
