@@ -24,6 +24,8 @@ the `bytes::Bytes` fields.
 - `LIGHTWALLET_PROTOCOL_VERSION` — the vendored release (newest
   `lightwallet-protocol/CHANGELOG.md` heading), served as
   `LightdInfo.lightwalletProtocolVersion`.
+- `FILE_DESCRIPTOR_SET` — the encoded descriptors of `service.proto` and
+  `compact_formats.proto`, comments included: what `zingod-grpc`'s server reflection answers from.
 - `frame` — gRPC length-prefixed framing (`[0x00][len u32 BE][message]`):
   `FRAME_HEADER`, `frame_into` (frame a message written in place), `framed_len`
   and `split_frame` (walk framed bytes). One implementation for every crate that

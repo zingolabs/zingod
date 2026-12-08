@@ -234,7 +234,7 @@ mod tests {
         use zingod_proto::proto::service;
         use zingod_sync::IndexKind;
 
-        use crate::service::Method;
+        use crate::service::{Method, Rpc};
         use crate::testing::{dispatch, fixed_snapshots, indexed, routes_serving, MAINNET};
 
         let chain = zingod_source::testing::MockChain::regtest().network(MAINNET);
@@ -264,7 +264,7 @@ mod tests {
                 request = request.header("grpc-timeout", header);
             }
             let mut request = request.body(StreamBody::new(unending)).expect("request");
-            Method::resolve(&mut request);
+            Rpc::resolve(&mut request);
             let start = Instant::now();
             let response = router.call(request).await.expect("router answers");
             let status = Status::from_header_map(response.headers()).expect("Trailers-Only status");

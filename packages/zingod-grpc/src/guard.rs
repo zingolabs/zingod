@@ -26,7 +26,7 @@ use crate::admission::{AdmissionState, Slot};
 use crate::lifetime::{Activity, Open};
 use crate::origin::{OriginGate, OriginVerdict};
 use crate::overload::Wallet;
-use crate::service::Method;
+use crate::service::{Method, Rpc};
 use crate::stall::{self, Ticket};
 use crate::{metrics, summary, wire};
 
@@ -97,15 +97,14 @@ fn status_of(headers: &HeaderMap) -> Option<(Code, Option<String>)> {
 /// Never pushes back itself: `inner` readied inside the call (`oneshot`)
 impl<Inner, ReqBody> tower::Service<Request<ReqBody>> for Guard<Inner>
 where
-    Inner: tower::Service<Request<Full<Bytes>>, Response = Response<tonic::body::Body>>
+    Inner: tower::Service<Request<tonic::body::Body>, Response = Response<tonic::body::Body>>
         + Clone
         + Send
         + 'static,
     Inner::Error: Send + 'static,
     Inner::Future: Send + 'static,
-    ReqBody: Body + Send + 'static,
-    ReqBody::Data: Send,
-    ReqBody::Error: std::fmt::Display,
+    ReqBody: Body<Data = Bytes> + Send + 'static,
+    ReqBody::Error: std::fmt::Display + Into<tower::BoxError>,
 {
     type Response = Response<Guarded<tonic::body::Body>>;
     type Error = Inner::Error;
@@ -116,9 +115,9 @@ where
     }
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
-        let method = Method::of_request(&request);
+        let rpc = Rpc::of_request(&request);
         let mut close = CloseOut {
-            method,
+            rpc,
             protocol: request.extensions().get().copied().unwrap_or(Protocol::Grpc),
             started: Instant::now(),
             answered: false,
@@ -149,6 +148,17 @@ where
         let client = self.stalls.client();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
+            let method = match rpc {
+                // bidi (its client awaits each answer before its next message): never whole first,
+                // so no slot to admit on; bounded per message + by the connection caps
+                Some(Rpc::Reflection(_)) => {
+                    let request = Request::from_parts(parts, tonic::body::Body::new(body));
+                    let response = inner.oneshot(request).await?;
+                    return Ok(response.map(|inner| Guarded { inner, slot: None, ticket, close }));
+                }
+                Some(Rpc::Wallet(method)) => Some(method),
+                None => None,
+            };
             let body = body.map_frame(|frame| {
                 if let Some(data) = frame.data_ref() {
                     arriving.add(data.remaining());
@@ -170,7 +180,8 @@ where
             };
             drop(arriving);
 
-            let response = inner.oneshot(Request::from_parts(parts, Full::new(body))).await?;
+            let body = tonic::body::Body::new(Full::new(body));
+            let response = inner.oneshot(Request::from_parts(parts, body)).await?;
             // header-carried `grpc-status` = unary answer or error, already complete
             let (code, message) = status_of(response.headers()).unzip();
             (close.code, close.message) = (code, message.flatten());
@@ -204,7 +215,7 @@ pub(crate) struct Guarded<B> {
 /// - `message` = non-`Ok` status message
 #[derive(Debug)]
 struct CloseOut {
-    method: Option<Method>,
+    rpc: Option<Rpc>,
     protocol: Protocol,
     started: Instant,
     answered: bool,
@@ -238,7 +249,7 @@ impl<B: Body<Data = Bytes> + Unpin> Body for Guarded<B> {
                     this.ticket.handed(chunk.len(), this.slot.as_ref().map(Slot::claim));
                     if !close.answered {
                         close.answered = true;
-                        metrics::first_message(close.method, close.started.elapsed());
+                        metrics::first_message(close.rpc, close.started.elapsed());
                     }
                     close.sent += u64::try_from(chunk.len()).expect("usize fits u64");
                 }
@@ -276,8 +287,8 @@ impl Drop for CloseOut {
             false => Code::Cancelled,
         });
         let elapsed = self.started.elapsed();
-        metrics::stream_finished(self.method, self.protocol, code, elapsed, self.sent);
-        summary::finished(self.method, code, self.message.as_deref().unwrap_or_default());
+        metrics::stream_finished(self.rpc, self.protocol, code, elapsed, self.sent);
+        summary::finished(self.rpc, code, self.message.as_deref().unwrap_or_default());
     }
 }
 
@@ -300,7 +311,7 @@ mod tests {
     #[derive(Clone)]
     struct Answers;
 
-    impl tower::Service<Request<Full<Bytes>>> for Answers {
+    impl tower::Service<Request<tonic::body::Body>> for Answers {
         type Response = Response<tonic::body::Body>;
         type Error = Infallible;
         type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
@@ -309,7 +320,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, request: Request<Full<Bytes>>) -> Self::Future {
+        fn call(&mut self, request: Request<tonic::body::Body>) -> Self::Future {
             let path = request.uri().path();
             let body = match path {
                 _ if path == "/open" || path == Method::GetMempoolStream.path() => {
@@ -341,7 +352,7 @@ mod tests {
             .uri(format!("http://localhost{path}"))
             .body(Full::new(Bytes::new()))
             .expect("request");
-        Method::resolve(&mut request);
+        Rpc::resolve(&mut request);
         request
     }
 
@@ -372,7 +383,7 @@ mod tests {
             StreamBody::new(futures::stream::iter([part]).chain(futures::stream::pending()));
         let mut trickled =
             Request::builder().uri("http://localhost/open").body(withheld).expect("request");
-        Method::resolve(&mut trickled);
+        Rpc::resolve(&mut trickled);
 
         let mut trickling = trickler.call(trickled);
         let still_collecting = (&mut trickling).now_or_never().is_none();

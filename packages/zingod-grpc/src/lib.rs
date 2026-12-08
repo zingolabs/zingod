@@ -2,6 +2,7 @@
 //!
 //! - [`GrpcService`] = every method in the one registry (`service.rs` `Method`), dispatched by
 //!   path over [`RouteDeps`] (`GrpcSnapshots`, the chain view, the validators)
+//! - gRPC server reflection beside it, always served (`reflection.rs`)
 //! - compact blocks = stored bytes, never re-encoded
 //! - one `GrpcSnapshot` per request or stream (`service.rs`)
 //! - Domain → wire owned by the byte-producing crate (no domain crate depends on the schema)
@@ -22,6 +23,7 @@ mod origin;
 mod overload;
 mod proxy_protocol;
 mod read_pool;
+mod reflection;
 mod routes;
 mod service;
 mod stall;

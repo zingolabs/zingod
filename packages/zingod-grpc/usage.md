@@ -49,7 +49,7 @@ let routes = RouteDeps {
     max_address_rows,                    // receives one t-address request may walk
     indexes,                             // Vec<IndexKind>: the configured ones
 };
-let server = GrpcService::new(grpc_listen_address, limits)  // limits.trusted_proxies included
+let server = GrpcService::new(grpc_listen_address, limits, capacity)?  // HostCapacity: the host's caps
     .with_retire(retire)                 // the owner's operator hold (zingod_grpc::Retire)
     .with_health(health)
     .with_tls(tls);
@@ -156,6 +156,13 @@ stall-watch ticket and its close-out metrics, so all three end when hyper drops 
   Each connection may send 10 at once and regains one per second; past that `429`. A non-`GET`
   is `405`, any other path over HTTP/1.x `404` — forwarded to the gRPC-web stack instead when
   `with_grpc_web(true)` (browser gRPC-web and its CORS preflight ride HTTP/1.1).
+- **Server reflection** (`reflection.rs`, no switch): `grpc.reflection.v1` and `v1alpha`
+  `ServerReflectionInfo`, tonic-reflection over `zingod_proto::FILE_DESCRIPTOR_SET`, answered
+  routed or not. It is the one bidirectional RPC: the guard hands its request body on streamed
+  instead of collecting it (a tool awaits each answer before its next message), so it takes no
+  work slot; each request message is capped at 4 KiB (one over it ends its stream unanswered)
+  and its streams count against the connection caps like any other. `service::Rpc` names a request over both services, and its
+  `method` label is `ServerReflectionInfo`.
 - **Browser gRPC-web** (`with_grpc_web(true)`): `tower-http` CORS (`*`, grpc-status / grpc-message
   / `grpc-retry-pushback-ms` exposed) answers the preflight, `tonic-web` translates gRPC-web
   framing; native gRPC is untouched (CORS short-circuits only an `OPTIONS` preflight). Off = no

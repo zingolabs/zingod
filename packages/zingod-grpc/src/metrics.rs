@@ -11,7 +11,7 @@ use crate::admission::Refusal;
 use crate::guard::Protocol;
 use crate::lifetime::RetireReason;
 use crate::origin::OriginVerdict;
-use crate::service::{Method, Reply};
+use crate::service::{Reply, Rpc};
 
 const REQUESTS_TOTAL: &str = "zingod.grpc.requests_total";
 const FIRST_MESSAGE_SECONDS: &str = "zingod.grpc.first_message_seconds";
@@ -45,8 +45,8 @@ pub fn sent_bytes_total() -> u64 {
 }
 
 /// `method` label (`None` = `unknown`: any other path, so the set stays fixed)
-pub(crate) fn method_label(method: Option<Method>) -> &'static str {
-    method.map_or("unknown", Method::name)
+pub(crate) fn method_label(rpc: Option<Rpc>) -> &'static str {
+    rpc.map_or("unknown", Rpc::name)
 }
 
 /// `code` label = `Code`'s `Debug` spelling (never formatted per request)
@@ -73,8 +73,8 @@ pub(crate) fn code_label(code: Code) -> &'static str {
 }
 
 /// Unknown path = one reply (answered `UNIMPLEMENTED`)
-fn reply(method: Option<Method>) -> Reply {
-    method.map_or(Reply::One, |method| method.route().reply)
+fn reply(rpc: Option<Rpc>) -> Reply {
+    rpc.map_or(Reply::One, Rpc::reply)
 }
 
 pub const METRICS: &[Metric] = &[
@@ -257,26 +257,26 @@ pub(crate) fn overload_shares(refused: f64, network: f64) {
 }
 
 /// A stream's first message (a one-reply RPC's = its whole answer: [`stream_finished`] times it)
-pub(crate) fn first_message(method: Option<Method>, elapsed: Duration) {
-    if reply(method) == Reply::Stream {
-        let method = method_label(method);
+pub(crate) fn first_message(rpc: Option<Rpc>, elapsed: Duration) {
+    if reply(rpc) == Reply::Stream {
+        let method = method_label(rpc);
         metrics::histogram!(FIRST_MESSAGE_SECONDS, "method" => method).record(elapsed);
     }
 }
 
 /// One stream's close-out (recorded where the body drops)
 pub(crate) fn stream_finished(
-    method: Option<Method>,
+    rpc: Option<Rpc>,
     protocol: Protocol,
     code: Code,
     elapsed: Duration,
     sent: u64,
 ) {
-    let name = method_label(method);
+    let name = method_label(rpc);
     let labels = [("method", name), ("code", code_label(code)), ("protocol", protocol.label())];
     metrics::counter!(REQUESTS_TOTAL, &labels).increment(1);
     // answers only (refusal = µs of no work)
-    if reply(method) == Reply::One && code == Code::Ok {
+    if reply(rpc) == Reply::One && code == Code::Ok {
         metrics::histogram!(DURATION_SECONDS, "method" => name).record(elapsed);
     }
     metrics::counter!(SENT_BYTES_TOTAL, "method" => name).increment(sent);

@@ -4409,6 +4409,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-reflection"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acccd136a4bf19810a1fde9c74edc6129b42a66b44d0c1c8aaa67aeb49a146a7"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "tonic-web"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5602,6 +5616,7 @@ dependencies = [
  "netlink-sys",
  "ppp",
  "prost",
+ "prost-types",
  "rayon",
  "rcgen",
  "rustls",
@@ -5615,6 +5630,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tonic",
+ "tonic-reflection",
  "tonic-web",
  "tower 0.5.3",
  "tower-http",

@@ -390,7 +390,7 @@ mod tests {
                 .uri(format!("http://localhost{}", Method::GetTaddressBalanceStream.path()))
                 .body(http_body_util::Full::new(Bytes::from(streamed.clone())))
                 .expect("request");
-            Method::resolve(&mut request);
+            crate::service::Rpc::resolve(&mut request);
             request
         };
 
