@@ -1,0 +1,356 @@
+syntax = "proto3";
+
+package zcash.lightclient.v2;
+
+// Compact data
+
+message ChainMetadata {
+  uint64 sapling_commitment_tree_size = 1;
+  uint64 orchard_commitment_tree_size = 2;
+  uint64 ironwood_commitment_tree_size = 3;
+}
+
+message TreeNodes {
+  repeated bytes sapling = 1;
+  repeated bytes orchard = 2;
+  repeated bytes ironwood = 3;
+}
+
+message TreeFrontier {
+  repeated bytes nodes = 1;
+}
+
+message TreeFrontiers {
+  TreeFrontier sapling = 1;
+  TreeFrontier orchard = 2;
+  TreeFrontier ironwood = 3;
+}
+
+message CompactBlock {
+  uint64 height = 1;
+  bytes hash = 2;
+  bytes prev_hash = 3;
+  uint32 time = 4;
+  repeated CompactTx vtx = 5;
+  ChainMetadata chain_metadata = 6;
+  TreeNodes tree_nodes = 7;
+  TreeFrontiers frontiers = 8;
+  bytes transparent_filter = 9;
+}
+
+message CompactTx {
+  uint64 index = 1;
+  bytes txid = 2;
+  uint32 fee = 3;
+  repeated CompactSaplingSpend spends = 4;
+  repeated CompactSaplingOutput outputs = 5;
+  repeated CompactOrchardAction actions = 6;
+  repeated CompactOrchardAction ironwood_actions = 7;
+}
+
+message CompactSaplingSpend {
+  bytes nf = 1;
+}
+
+message CompactSaplingOutput {
+  bytes cmu = 1; // [32]
+  bytes ephemeral_key = 2; // [32]
+  bytes ciphertext = 3; // [52]
+}
+
+message CompactOrchardAction {
+  bytes nullifier = 1; // [32]
+  bytes cmx = 2; // [32]
+  bytes ephemeral_key = 3; // [32]
+  bytes ciphertext = 4; // [52]
+}
+
+// Full data
+
+message Block {
+  uint64 height = 1;
+  bytes hash = 2;
+  bytes prev_hash = 3;
+  uint32 time = 4;
+  repeated Transaction vtx = 5;
+  ChainMetadata chain_metadata = 6;
+  TreeNodes tree_nodes = 7;
+  TreeFrontiers frontiers = 8;
+}
+
+message Transaction {
+  uint64 index = 1;
+  bytes txid = 2;
+  uint32 fee = 3;
+  repeated SaplingSpend spends = 4;
+  repeated SaplingOutput outputs = 5;
+  repeated OrchardAction actions = 6;
+  repeated OrchardAction ironwood_actions = 7;
+  repeated TxIn vin = 8;
+  repeated TxOut vout = 9;
+}
+
+message SaplingSpend {
+  bytes nf = 1;
+}
+
+message SaplingOutput {
+  bytes cmu = 1; // [32]
+  bytes ephemeral_key = 2; // [32]
+  bytes enc_ciphertext = 3; // [580]
+  bytes cv = 4; // [32]
+  bytes out_ciphertext = 5; // [80]
+}
+
+message OrchardAction {
+  bytes nullifier = 1; // [32]
+  bytes cmx = 2; // [32]
+  bytes ephemeral_key = 3; // [32]
+  bytes enc_ciphertext = 4; // [580]
+  bytes cv_net = 5; // [32]
+  bytes out_ciphertext = 6; // [80]
+}
+
+message TxIn {
+  bytes prevout_txid = 1;
+  uint32 prevout_index = 2;
+}
+
+message TxOut {
+  uint64 value = 1;
+  bytes script_pub_key = 2;
+}
+
+// Shared
+
+enum SendResult {
+  SEND_RESULT_ACCEPTED = 0;
+  SEND_RESULT_ALREADY_KNOWN = 1;
+  SEND_RESULT_REJECTED = 2;
+}
+
+message BlockId {
+  uint64 height = 1;
+  bytes hash = 2;
+}
+
+message FilterHeader {
+  uint64 height = 1;
+  bytes header = 2;
+}
+
+message HistoryNodeProof {
+  uint64 leaf_height = 1;
+  bytes leaf_header = 2;
+  bytes leaf_node = 3;
+  bytes auth_data_root = 4;
+}
+
+message HistoryProof {
+  bytes tip_header = 1;
+  bytes auth_data_root = 2;
+  bytes block_commitments_terminator = 3;
+  repeated bytes peaks = 4;
+  repeated HistoryNodeProof leaves = 5;
+  repeated bytes nodes = 6;
+}
+
+message DigestNodes {
+  uint32 tx_version = 1;
+  bytes header_digest = 2;
+  bytes transparent_digest = 3;
+  bytes sapling_spends_noncompact_digest = 4;
+  bytes sapling_outputs_memos_digest = 5;
+  bytes sapling_outputs_noncompact_digest = 6;
+  int64 sapling_value_balance = 7;
+  bytes orchard_memos_digest = 8;
+  bytes orchard_noncompact_digest = 9;
+  uint32 orchard_flags = 10;
+  int64 orchard_value_balance = 11;
+  bytes orchard_anchor = 12;
+  bytes ironwood_memos_digest = 13;
+  bytes ironwood_noncompact_digest = 14;
+  uint32 ironwood_flags = 15;
+  int64 ironwood_value_balance = 16;
+  bytes sequence_digest = 17;
+}
+
+message TxAuthData {
+  oneof data {
+    bytes txid = 1;
+    DigestNodes digests = 2;
+  }
+}
+
+message BlockAuth {
+  uint64 height = 1;
+  bytes header = 2;
+  repeated TxAuthData transactions = 3;
+}
+
+// Requests and responses
+
+message GetCompactBlockRangeRequest {
+  uint64 start_height = 1;
+  uint64 end_height = 2;
+}
+
+message GetCompactBlockRangeResponse {
+  CompactBlock block = 1;
+}
+
+message GetBlockRequest {
+  uint64 height = 1;
+}
+
+message GetBlockResponse {
+  Block block = 1;
+}
+
+message StreamTipRequest {
+  BlockId from = 1;
+}
+
+message StreamTipResponse {
+  oneof event {
+    Block block = 1;
+    BlockId rollback = 2;
+    Transaction mempool_add = 3;
+    bytes mempool_remove = 4;
+    BlockId tip = 5;
+  }
+}
+
+message SendTransactionRequest {
+  bytes transaction = 1;
+}
+
+enum RejectReason {
+  REJECT_REASON_INVALID = 0;
+  REJECT_REASON_EXPIRED = 1;
+  REJECT_REASON_DOUBLE_SPEND = 2;
+  REJECT_REASON_FEE_TOO_LOW = 3;
+}
+
+message SendTransactionResponse {
+  SendResult result = 1;
+  RejectReason reject_reason = 2;
+}
+
+message NetworkUpgrade {
+  string name = 1;
+  uint32 consensus_branch_id = 2;
+  uint64 activation_height = 3;
+}
+
+enum Transport {
+  TRANSPORT_GRPC = 0;
+  TRANSPORT_QUIC = 1;
+  TRANSPORT_TOR = 2;
+  TRANSPORT_NYM = 3;
+  TRANSPORT_IROH = 4;
+}
+
+message TransportEndpoint {
+  Transport transport = 1;
+  string address = 2;
+  bytes public_key = 3;
+}
+
+message GetServerInfoRequest {}
+
+enum Capability {
+  CAPABILITY_LIGHT_CLIENT = 0;
+  CAPABILITY_VERIFICATION = 1;
+}
+
+message GetServerInfoResponse {
+  string protocol_version = 1;
+  bytes genesis_hash = 2;
+  BlockId tip = 3;
+  repeated NetworkUpgrade upgrades = 4;
+  string server_name = 5;
+  string server_version = 6;
+  string donation_address = 7;
+  repeated TransportEndpoint transports = 8;
+  repeated Capability capabilities = 9;
+}
+
+message GetStandardFeeRequest {}
+
+message GetStandardFeeResponse {
+  uint64 marginal_fee_zat = 1;
+  uint32 estimator_version = 2;
+}
+
+enum Pool {
+  POOL_SAPLING = 0;
+  POOL_ORCHARD = 1;
+  POOL_IRONWOOD = 2;
+}
+
+message GetSubtreeRootsRequest {
+  Pool pool = 1;
+  uint32 start_index = 2;
+  uint32 max_entries = 3;
+}
+
+message GetSubtreeRootsResponse {
+  uint32 index = 1;
+  bytes root = 2;
+  bytes completing_hash = 3;
+  uint64 completing_height = 4;
+}
+
+message GetBlockAuthRequest {
+  uint64 height = 1;
+}
+
+message GetBlockAuthResponse {
+  BlockAuth block_auth = 1;
+}
+
+message GetBlockRangeAuthRequest {
+  uint64 start_height = 1;
+  uint64 end_height = 2;
+}
+
+message GetBlockRangeAuthResponse {
+  BlockAuth block_auth = 1;
+}
+
+message GetHistoryProofRequest {
+  uint64 tip_height = 1;
+  repeated uint64 leaf_heights = 2;
+  repeated bytes work_points = 3;
+}
+
+message GetHistoryProofResponse {
+  HistoryProof history_proof = 1;
+}
+
+message GetFilterHeadersRequest {
+  uint64 start_height = 1;
+  uint64 end_height = 2;
+}
+
+message GetFilterHeadersResponse {
+  FilterHeader filter_header = 1;
+}
+
+service IndexService {
+  // Light Client Endpoints
+  rpc GetCompactBlockRange(GetCompactBlockRangeRequest) returns (stream GetCompactBlockRangeResponse) {}
+  rpc GetBlock(GetBlockRequest) returns (GetBlockResponse) {}
+  rpc StreamTip(StreamTipRequest) returns (stream StreamTipResponse) {}
+  rpc SendTransaction(SendTransactionRequest) returns (SendTransactionResponse) {}
+  rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse) {}
+  rpc GetStandardFee(GetStandardFeeRequest) returns (GetStandardFeeResponse) {}
+  rpc GetSubtreeRoots(GetSubtreeRootsRequest) returns (stream GetSubtreeRootsResponse) {}
+
+  // Verification Endpoints
+  rpc GetBlockAuth(GetBlockAuthRequest) returns (GetBlockAuthResponse) {}
+  rpc GetBlockRangeAuth(GetBlockRangeAuthRequest) returns (stream GetBlockRangeAuthResponse) {}
+  rpc GetHistoryProof(GetHistoryProofRequest) returns (GetHistoryProofResponse) {}
+  rpc GetFilterHeaders(GetFilterHeadersRequest) returns (stream GetFilterHeadersResponse) {}
+}

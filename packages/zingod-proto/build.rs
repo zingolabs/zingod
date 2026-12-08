@@ -7,6 +7,7 @@ use tonic_prost_build::configure;
 const COMPACT_FORMATS_PROTO: &str = "proto/compact_formats.proto";
 const SERVICE_PROTO: &str = "proto/service.proto";
 const ZEBRA_INDEXER_PROTO: &str = "proto/zebra_indexer.proto";
+const LIGHTCLIENT_V2_PROTO: &str = "proto/lightclient_v2.proto";
 const PROTOCOL_CHANGELOG: &str = "lightwallet-protocol/CHANGELOG.md";
 
 /// Service's compact-format types → `proto::compact_formats` (never generated twice)
@@ -43,6 +44,7 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed={COMPACT_FORMATS_PROTO}");
     println!("cargo:rerun-if-changed={SERVICE_PROTO}");
     println!("cargo:rerun-if-changed={ZEBRA_INDEXER_PROTO}");
+    println!("cargo:rerun-if-changed={LIGHTCLIENT_V2_PROTO}");
     println!("cargo:rerun-if-changed={PROTOCOL_CHANGELOG}");
 
     let version = vendored_protocol_version(&fs::read_to_string(PROTOCOL_CHANGELOG)?)?;
@@ -81,6 +83,14 @@ fn main() -> io::Result<()> {
         .out_dir(module_dir("zebra_indexer")?)
         .bytes(".zebra.indexer.rpc.BlockAndHash.data")
         .compile_protos(&[ZEBRA_INDEXER_PROTO], &["proto/"])?;
+
+    // light client protocol v2 (draft ZIP): client only, as `service`
+    if env::var_os("CARGO_FEATURE_LIGHTCLIENT_V2").is_some() {
+        configure()
+            .build_server(false)
+            .out_dir(module_dir("lightclient_v2")?)
+            .compile_protos(&[LIGHTCLIENT_V2_PROTO], &["proto/"])?;
+    }
 
     Ok(())
 }

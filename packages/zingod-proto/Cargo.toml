@@ -26,3 +26,7 @@ ignored = ["prost", "serde", "tonic", "tonic-prost"] # used by build.rs-generate
 
 [lints.rust]
 unreachable_pub = "warn"
+
+[features]
+# `proto::lightclient_v2` (draft light client protocol v2)
+lightclient-v2 = []
