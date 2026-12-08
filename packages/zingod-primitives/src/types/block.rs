@@ -47,13 +47,34 @@ pub enum BodyMismatch {
 pub struct Block {
     header: DecodedHeader,
     transactions: Vec<Transaction>,
+    #[cfg(feature = "verification")]
+    auth: Option<std::sync::Arc<super::BlockAuth>>,
 }
 
 impl Block {
     /// Every block mines a coinbase (slot 0): an empty list = a decode bug, never data
     pub fn new(header: DecodedHeader, transactions: Vec<Transaction>) -> Self {
         assert!(!transactions.is_empty(), "block {:?} with no coinbase", header.height);
-        Self { header, transactions }
+        Self {
+            header,
+            transactions,
+            #[cfg(feature = "verification")]
+            auth: None,
+        }
+    }
+
+    /// `auth` = this block's own (one entry per transaction, asserted)
+    #[cfg(feature = "verification")]
+    pub fn with_auth(mut self, auth: super::BlockAuth) -> Self {
+        assert_eq!(auth.transactions.len(), self.transactions.len(), "one TxAuth per transaction");
+        self.auth = Some(std::sync::Arc::new(auth));
+        self
+    }
+
+    /// `None` = built by hand, not decoded from consensus bytes
+    #[cfg(feature = "verification")]
+    pub fn auth(&self) -> Option<&super::BlockAuth> {
+        self.auth.as_deref()
     }
 
     pub fn header(&self) -> &DecodedHeader {
@@ -81,9 +102,11 @@ impl Block {
 
     /// Bytes held in memory: inline + every allocation's capacity (allocator overhead excluded)
     pub fn footprint(&self) -> usize {
-        size_of::<Self>()
-            + size_of::<Transaction>() * self.transactions.capacity()
-            + self.transactions.iter().map(Transaction::heap_size).sum::<usize>()
+        let heap = size_of::<Transaction>() * self.transactions.capacity()
+            + self.transactions.iter().map(Transaction::heap_size).sum::<usize>();
+        #[cfg(feature = "verification")]
+        let heap = heap + self.auth.as_ref().map_or(0, |auth| auth.footprint());
+        size_of::<Self>() + heap
     }
 }
 

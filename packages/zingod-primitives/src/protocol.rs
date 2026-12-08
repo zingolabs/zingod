@@ -6,21 +6,34 @@ use zcash_protocol::value::Zatoshis;
 
 use crate::types::PerPool;
 
-/// ZIP 317 marginal fee, zatoshis per logical action, before ZIP 2009 lowered it
+/// ZIP 317 `marginal_fee` before Revision 2, zatoshis per logical action
 const LEGACY_MARGINAL_FEE: u64 = 5_000;
 
-/// ZIP 2009's marginal fee
+/// ZIP 317 `marginal_fee` from Revision 2 (ZIP 2009)
 const MARGINAL_FEE: u64 = 1_000;
 
-/// Mainnet height wallets switch to [`MARGINAL_FEE`] at (draft ZIP, zcash/zips#1352: zebrad's
-/// `getstandardfee`, after the v6.3.0 end-of-support halt)
-const MAINNET_MARGINAL_FEE_HEIGHT: u32 = 3_590_000;
+/// ZIP 317 `grace_actions`
+const GRACE_ACTIONS: u32 = 2;
 
-/// Fee per logical action a transaction mined at `height` pays (`GetStandardFee`; test networks =
-/// [`MARGINAL_FEE`] at every height)
+/// ZIP 317 Revision 2's `FEE_REDUCTION_HEIGHT` (`None` = regtest: the ZIP names none, zebrad's
+/// mempool + `getstandardfee` = [`MARGINAL_FEE`] at every height)
+fn fee_reduction_height(network: NetworkType) -> Option<u32> {
+    match network {
+        NetworkType::Main => Some(3_590_000),
+        NetworkType::Test => Some(4_465_026),
+        NetworkType::Regtest => None,
+    }
+}
+
+/// ZIP 317 `marginal_fee` for a transaction mined at `height` (a node's = the next block's)
 pub fn standard_fee(network: NetworkType, height: BlockHeight) -> Zatoshis {
-    let legacy = network == NetworkType::Main && u32::from(height) < MAINNET_MARGINAL_FEE_HEIGHT;
+    let legacy = fee_reduction_height(network).is_some_and(|from| u32::from(height) < from);
     Zatoshis::const_from_u64(if legacy { LEGACY_MARGINAL_FEE } else { MARGINAL_FEE })
+}
+
+/// ZIP 317 `conventional_fee` of `logical_actions` mined at `height`
+pub fn conventional_fee(network: NetworkType, height: BlockHeight, logical_actions: u32) -> u64 {
+    u64::from(standard_fee(network, height)) * u64::from(logical_actions.max(GRACE_ACTIONS))
 }
 
 /// Mainnet's or testnet's activation heights, as librustzcash compiles them (`None` = regtest:
@@ -96,18 +109,30 @@ mod tests {
         assert_eq!(pool_activations(&no_nu5), expected, "no NU5 = never orchard");
     }
 
+    /// ZIP 317 Revision 2: 5,000 → 1,000 at `FEE_REDUCTION_HEIGHT` (mainnet 3,590,000, testnet
+    /// 4,465,026), regtest 1,000 throughout; conventional fee = marginal x max(2, actions)
     #[test]
-    fn the_standard_fee_drops_to_a_thousand_at_the_mainnet_switch_and_is_a_thousand_on_test_nets() {
-        let at = |network, height: u32| u64::from(standard_fee(network, BlockHeight::from(height)));
+    fn the_marginal_fee_drops_to_a_thousand_at_each_networks_fee_reduction_height() {
+        // network, height, marginal fee, conventional fee of 1 + 3 logical actions
         #[rustfmt::skip]
         let cases = [
-            (NetworkType::Main,    3_589_999, 5_000),
-            (NetworkType::Main,    3_590_000, 1_000),
-            (NetworkType::Test,    1,         1_000),
-            (NetworkType::Regtest, 1,         1_000),
+            (NetworkType::Main,    0,         5_000, 10_000, 15_000),
+            (NetworkType::Main,    3_589_999, 5_000, 10_000, 15_000),
+            (NetworkType::Main,    3_590_000, 1_000, 2_000,  3_000),
+            (NetworkType::Test,    3_590_000, 5_000, 10_000, 15_000),
+            (NetworkType::Test,    4_465_025, 5_000, 10_000, 15_000),
+            (NetworkType::Test,    4_465_026, 1_000, 2_000,  3_000),
+            (NetworkType::Regtest, 0,         1_000, 2_000,  3_000),
+            (NetworkType::Regtest, 4_465_025, 1_000, 2_000,  3_000),
         ];
-        for (network, height, fee) in cases {
-            assert_eq!(at(network, height), fee, "{network:?} at {height}");
+        for (network, height, marginal, one, three) in cases {
+            let at = BlockHeight::from(height);
+            let fees = (
+                u64::from(standard_fee(network, at)),
+                conventional_fee(network, at, 1),
+                conventional_fee(network, at, 3),
+            );
+            assert_eq!(fees, (marginal, one, three), "{network:?} at {height}");
         }
     }
 }

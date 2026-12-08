@@ -25,3 +25,9 @@ unreachable_pub = "warn"
 
 [dev-dependencies]
 toml.workspace = true
+
+[features]
+# light client protocol v2 domain types (`BlockTreeNodes`)
+lcp-v2 = []
+# each block's verification data (`BlockAuth`, `Block::auth`)
+verification = ["lcp-v2"]
