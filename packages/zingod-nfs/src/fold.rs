@@ -19,7 +19,8 @@ pub(crate) struct Folded {
 ///
 /// - compact-block's fees: utxo-set's fold, else (utxo-set durable at `block`) its
 ///   stored fees record
-/// - panics: compact-block covered, utxo-set disabled
+/// - v2 indexes' tree nodes: tree-state's fold, else (tree-state durable at `block`) read back
+/// - panics: compact-block covered + utxo-set disabled, v2 index covered + tree-state disabled
 pub(crate) fn fold_block<V: SequenceRead + MapRead>(
     parent: &Views<V>,
     block: &Block,
@@ -27,14 +28,42 @@ pub(crate) fn fold_block<V: SequenceRead + MapRead>(
 ) -> Result<Folded, FoldError> {
     let mut layers = PerIndex::default();
     let mut fees = None;
+    #[cfg(feature = "lcp-v2")]
+    let mut tree_nodes = None;
     for (kind, layer, view) in parent.each().filter(|(kind, ..)| covers.contains(*kind)) {
-        if kind == IndexKind::CompactBlock && fees.is_none() {
+        let takes_fees = kind == IndexKind::CompactBlock;
+        #[cfg(feature = "lcp-v2")]
+        let takes_fees = takes_fees || kind == IndexKind::CompactBlockV2;
+        if takes_fees && fees.is_none() {
             let utxo_set = parent.utxo_set().expect("compact-block folds with utxo-set enabled");
             fees = Some(utxo_set.block_fees(block));
         }
         let mut out = layer.schema().changes(block.block_ref());
-        let folded = fold(kind, view, block, fees.as_ref(), &mut out)?;
-        fees = folded.or(fees);
+        match kind {
+            #[cfg(feature = "lcp-v2")]
+            IndexKind::TreeState if crate::compact_block_v2::takes_tree_nodes(covers) => {
+                tree_nodes = Some(crate::compact_block_v2::fold_tree_state(view, block, &mut out)?);
+            }
+            #[cfg(feature = "lcp-v2")]
+            IndexKind::CompactBlockV2 => {
+                let (fees, nodes) = (fees.as_ref(), tree_nodes.as_ref());
+                crate::compact_block_v2::fold_at(parent, block, fees, nodes, view, &mut out);
+            }
+            #[cfg(feature = "verification")]
+            IndexKind::VerificationV2 => {
+                let tree_state = layers.get(IndexKind::TreeState);
+                let nodes = tree_nodes.take();
+                crate::verification_v2::fold_at(parent, tree_state, block, nodes, view, &mut out)?;
+            }
+            IndexKind::UtxoSet
+            | IndexKind::CompactBlock
+            | IndexKind::BlockHash
+            | IndexKind::TreeState
+            | IndexKind::TransparentAddress
+            | IndexKind::TxidLocation => {
+                fees = fold(kind, view, block, fees.as_ref(), &mut out)?.or(fees);
+            }
+        }
         layers.insert(kind, layer.with(&out));
     }
     Ok(Folded { layers })
@@ -86,8 +115,12 @@ mod tests {
 
         let every: IndexSet = IndexKind::ALL.into_iter().collect();
         let root = Views::at(&durable, &PerIndex::default(), None);
+        #[cfg(feature = "verification")]
+        let root = root.scheduled(chain.schedule().upgrades);
         let folded = fold_block(&root, genesis, every).expect("folds");
         let parent = Views::at(&durable, &folded.layers, Some(H0));
+        #[cfg(feature = "verification")]
+        let parent = parent.scheduled(chain.schedule().upgrades);
         let folded = fold_block(&parent, block, every).expect("folds");
 
         let views = Views::at(&durable, &folded.layers, Some(h(1)));

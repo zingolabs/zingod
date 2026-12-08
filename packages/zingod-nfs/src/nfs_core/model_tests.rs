@@ -157,7 +157,7 @@ struct Writer {
 #[derive(Debug)]
 enum Due {
     Body(Checked),
-    Folded { at: BlockRef, covers: IndexSet, toys: Toys },
+    Folded { at: BlockRef, covers: IndexSet, toys: Box<Toys> },
     Commit(IndexKind),
 }
 
@@ -292,12 +292,12 @@ impl Sim {
         self.core = NfsCore::new(self.lookahead, enabled, WINDOW);
         self.told = enabled.iter().map(|kind| (kind, None)).collect();
         self.publish(context);
-        self.step(Input::Durable(self.durable()), context);
+        self.step(Input::durable(self.durable()), context);
     }
 
     fn step(&mut self, input: Input<Toys>, context: &str) {
         if let Input::Durable(tips) = &input {
-            self.told = tips.clone();
+            self.told = DurableTips::clone(tips);
         }
         let outputs = self.core.step(input);
         self.core.check();
@@ -394,7 +394,7 @@ impl Sim {
             toys.insert(kind, fold(parent, block));
         }
         let due = self.later(4);
-        self.pending.push((due, Due::Folded { at, covers, toys }));
+        self.pending.push((due, Due::Folded { at, covers, toys: Box::new(toys) }));
     }
 
     /// - N4: on its chain's best, every index = the oracle (node) or durable at or past it
@@ -513,7 +513,7 @@ impl Sim {
                     Input::Body(body)
                 }
                 Due::Folded { at, covers, toys } => {
-                    Input::Folded { at, covers, folded: Arc::new(toys) }
+                    Input::Folded { at, covers, folded: Arc::new(*toys) }
                 }
                 Due::Commit(kind) => {
                     let finalized_tip = self.given.as_ref().map(|chain| chain.finalized_tip());
@@ -522,7 +522,7 @@ impl Sim {
                     if finalized_tip.map(|tip| tip.height) > writer.durable.map(|tip| tip.height) {
                         writer.durable = finalized_tip;
                     }
-                    Input::Durable(self.durable())
+                    Input::durable(self.durable())
                 }
             };
             self.step(input, context);

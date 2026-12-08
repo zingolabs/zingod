@@ -29,8 +29,29 @@ zingod-traffic.workspace = true
 zcash_protocol.workspace = true
 zingod-internal-txid-location.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
+zingod-index-compact-block-v2 = { workspace = true, optional = true }
+zingod-index-verification-v2 = { workspace = true, optional = true }
 
 [features]
+# compact-block-v2 index (light client protocol v2), fed by utxo-set's fees + tree-state's nodes
+lcp-v2 = [
+    "dep:zingod-index-compact-block-v2",
+    "zingod-index-compact-block-v2/lcp-v2",
+    "zingod-index-tree-state/lcp-v2",
+    "zingod-primitives/lcp-v2",
+    "zingod-source/lcp-v2",
+    "zingod-sync/lcp-v2",
+]
+# verification-v2 index, fed by tree-state's nodes with each tree's root
+verification = [
+    "lcp-v2",
+    "dep:zingod-index-verification-v2",
+    "zingod-index-verification-v2/verification",
+    "zingod-primitives/verification",
+    # verification-v2 folds each block's `Block::auth` (decode attaches it)
+    "zingod-source/verification",
+    "zingod-sync/verification",
+]
 # `NfsPublication::fixed` (no driver) + `ChainParams::of(MockChain)`
 testing = ["zingod-source/testing"]
 

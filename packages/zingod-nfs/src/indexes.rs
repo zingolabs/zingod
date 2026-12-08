@@ -24,6 +24,9 @@ pub enum FoldError {
     UtxoSet(#[from] zingod_index_utxo_set::FoldError),
     #[error("tree_state: {0}")]
     TreeState(#[from] zingod_index_tree_state::FoldError),
+    #[cfg(feature = "verification")]
+    #[error("verification_v2: {0}")]
+    VerificationV2(#[from] zingod_index_verification_v2::FoldError),
 }
 
 /// `kind`'s store layout on `network`
@@ -35,6 +38,10 @@ pub fn schema(kind: IndexKind, network: NetworkType) -> Schema {
         IndexKind::TreeState => zingod_index_tree_state::schema(network),
         IndexKind::TransparentAddress => zingod_index_transparent_address::schema(network),
         IndexKind::TxidLocation => zingod_internal_txid_location::schema(network),
+        #[cfg(feature = "lcp-v2")]
+        IndexKind::CompactBlockV2 => zingod_index_compact_block_v2::schema(network),
+        #[cfg(feature = "verification")]
+        IndexKind::VerificationV2 => zingod_index_verification_v2::schema(network),
     }
 }
 
@@ -47,6 +54,10 @@ pub fn write_buffer(kind: IndexKind) -> NonZeroUsize {
         IndexKind::TreeState => zingod_index_tree_state::WRITE_BUFFER,
         IndexKind::TransparentAddress => zingod_index_transparent_address::WRITE_BUFFER,
         IndexKind::TxidLocation => zingod_internal_txid_location::WRITE_BUFFER,
+        #[cfg(feature = "lcp-v2")]
+        IndexKind::CompactBlockV2 => zingod_index_compact_block_v2::WRITE_BUFFER,
+        #[cfg(feature = "verification")]
+        IndexKind::VerificationV2 => zingod_index_verification_v2::WRITE_BUFFER,
     }
 }
 
@@ -87,18 +98,32 @@ pub fn fold(
             let parent = TxidLocationReader::new(parent);
             zingod_internal_txid_location::fold(&parent, block, out);
         }
+        #[cfg(feature = "lcp-v2")]
+        IndexKind::CompactBlockV2 => {
+            panic!("lcp-v2 folds with tree-state's nodes: `fold_compact_block_v2`")
+        }
+        #[cfg(feature = "verification")]
+        IndexKind::VerificationV2 => {
+            panic!("verification-v2 folds with tree-state's roots: `fold_verification_v2`")
+        }
     }
     Ok(None)
 }
 
 /// A writer's `run`, unstarted: given its finalized stream, follows it through `Shutdown`
 pub(crate) type WriterRun = Box<dyn FnOnce(Subscription<Block>) -> RunFuture + Send>;
-pub(crate) type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type RunFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+pub(crate) fn boxed<F: Future<Output = ()> + Send + 'static>(run: F) -> RunFuture {
+    Box::pin(run)
+}
 
 /// utxo-set's fees → compact-block's writer (one pairing per daemon)
 pub struct FeeWiring {
     sink: Option<FeeSink>,
     compact_block: Option<Subscription<BlockFees>>,
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) v2: crate::compact_block_v2::V2Wiring,
 }
 
 impl FeeWiring {
@@ -107,7 +132,21 @@ impl FeeWiring {
         let mut sink = FeeSink::new();
         let name = IndexKind::CompactBlock.name();
         let compact_block = compact_block.map(|queue| sink.subscribe(name, queue));
-        Self { sink: Some(sink), compact_block }
+        Self {
+            sink: Some(sink),
+            compact_block,
+            #[cfg(feature = "lcp-v2")]
+            v2: crate::compact_block_v2::V2Wiring::default(),
+        }
+    }
+
+    /// compact-block-v2 on: fees + tree-state's nodes to it, `queue` bytes per input
+    ///
+    /// - panics: after utxo-set's writer took the fee sink
+    #[cfg(feature = "lcp-v2")]
+    pub fn compact_block_v2(&mut self, queue: NonZeroUsize) {
+        let fees = self.sink.as_mut().expect("lcp-v2 subscribed before utxo-set's writer");
+        self.v2 = crate::compact_block_v2::V2Wiring::subscribed(fees, queue);
     }
 }
 
@@ -122,9 +161,6 @@ pub fn writer<S>(
 where
     S: Store<View: SequenceRead + MapRead> + Send + 'static,
 {
-    fn boxed<F: Future<Output = ()> + Send + 'static>(run: F) -> RunFuture {
-        Box::pin(run)
-    }
     match kind {
         IndexKind::UtxoSet => {
             let (writer, sink) = (UtxoSetIndexWriter::new(store), fees.sink.take());
@@ -142,8 +178,20 @@ where
         }
         IndexKind::TreeState => {
             let writer = TreeStateIndexWriter::new(store);
+            #[cfg(feature = "lcp-v2")]
+            if let Some((sink, roots)) = fees.v2.take_tree_nodes() {
+                let handle = writer.handle();
+                return (
+                    handle,
+                    Box::new(move |blocks| boxed(writer.run_with_nodes(blocks, sink, roots))),
+                );
+            }
             (writer.handle(), Box::new(move |blocks| boxed(writer.run(blocks))))
         }
+        #[cfg(feature = "lcp-v2")]
+        IndexKind::CompactBlockV2 => crate::compact_block_v2::writer(store, fees),
+        #[cfg(feature = "verification")]
+        IndexKind::VerificationV2 => crate::verification_v2::writer(store, fees),
         IndexKind::TransparentAddress => {
             let writer = TransparentAddressIndexWriter::new(store);
             (writer.handle(), Box::new(move |blocks| boxed(writer.run(blocks))))

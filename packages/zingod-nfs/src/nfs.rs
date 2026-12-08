@@ -105,7 +105,7 @@ impl<S: ChainDataSource, V: PinnedView> Nfs<S, V> {
         let mut fetches = Fetches::default();
         let chain = self.chain.borrow_and_update().clone();
         let mut inputs: Vec<Input<Folded>> = chain.map(Input::Chain).into_iter().collect();
-        inputs.push(Input::Durable(self.refresh()));
+        inputs.push(Input::durable(self.refresh()));
         loop {
             for input in inputs.drain(..) {
                 for output in core.step(input) {
@@ -132,7 +132,7 @@ impl<S: ChainDataSource, V: PinnedView> Nfs<S, V> {
                         return Err(NfsError::IndexGone(kind.name()));
                     }
                     commits.spawn(next_commit(kind, handle));
-                    inputs.push(Input::Durable(self.refresh()));
+                    inputs.push(Input::durable(self.refresh()));
                 }
             }
         }
@@ -164,6 +164,8 @@ impl<S: ChainDataSource, V: PinnedView> Nfs<S, V> {
                 let layers = parent.as_deref().map_or(&empty, |folded| &folded.layers);
                 let below = u32::from(at.height).checked_sub(1);
                 let parent = Views::at(&self.durable, layers, below.map(BlockHeight::from));
+                #[cfg(feature = "verification")]
+                let parent = parent.scheduled(self.params.schedule);
                 work.spawn(async move {
                     let folded = compute(move || fold_block(&parent, &block, covers)).await?;
                     Ok(Input::Folded { at, covers, folded: Arc::new(folded) })

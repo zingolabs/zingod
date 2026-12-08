@@ -78,18 +78,55 @@ fn first_difference(got: &Tables, oracle: &Tables) -> Option<String> {
     None
 }
 
-/// Every index folded from genesis through `path` by its own fold, into fresh stores
-fn oracle(path: &[Arc<Block>]) -> Vec<(IndexKind, Tables)> {
+/// Every index folded from `chain`'s genesis through `through` by its own fold, into fresh stores
+fn oracle(chain: &MockChain, through: BlockRef) -> Vec<(IndexKind, Tables)> {
+    let path = chain.blocks(through);
     let engine = DiskEngine::new(SimFs::new(), zingod_persistence::LsmConfig::default());
     let open = |kind: IndexKind| {
         engine.open(Path::new(kind.name()), &schema(kind, NETWORK), NonZeroUsize::MAX)
     };
     let mut stores: Vec<(IndexKind, DiskStore)> =
         IndexKind::ALL.iter().map(|&kind| (kind, open(kind).expect("fresh store"))).collect();
-    for block in path {
+    for block in &path {
         let mut fees = None;
+        #[cfg(feature = "lcp-v2")]
+        let mut tree_state = None;
         for (kind, store) in &mut stores {
             let mut out = store.changes(block.block_ref());
+            // verification-v2: tree-state's nodes + roots, read back off its store
+            #[cfg(feature = "verification")]
+            if *kind == IndexKind::VerificationV2 {
+                let schedule = chain.schedule().upgrades;
+                let tree_state = tree_state.clone().expect("tree-state folds before v2");
+                let tree_state = zingod_index_tree_state::TreeStateReader::new(tree_state);
+                let mut nodes = tree_state.block_tree_nodes(block);
+                nodes.roots = Some(tree_state.tree_roots(nodes.height, None).1);
+                let parent = store.applied();
+                let folded =
+                    crate::fold_verification_v2(parent, &schedule, block, &nodes, &mut out);
+                folded.expect("a header committing as consensus has it");
+                store.apply(out);
+                continue;
+            }
+            // v2: tree-state's nodes, read back off its store (folded first, ALL order)
+            #[cfg(feature = "lcp-v2")]
+            if *kind == IndexKind::CompactBlockV2 {
+                let tree_state = tree_state.clone().expect("tree-state folds before v2");
+                let nodes = zingod_index_tree_state::TreeStateReader::new(tree_state)
+                    .block_tree_nodes(block);
+                let fees = fees.as_ref().expect("utxo-set folds before v2");
+                crate::fold_compact_block_v2(store.applied(), block, fees, &nodes, &mut out);
+                store.apply(out);
+                continue;
+            }
+            #[cfg(feature = "lcp-v2")]
+            if *kind == IndexKind::TreeState {
+                let folded = fold(*kind, store.applied(), block, None, &mut out);
+                folded.expect("canonical block");
+                store.apply(out);
+                tree_state = Some(store.applied());
+                continue;
+            }
             let folded = fold(*kind, store.applied(), block, fees.as_ref(), &mut out);
             fees = folded.expect("canonical block").or(fees);
             store.apply(out);
@@ -161,8 +198,7 @@ fn verify(
             let message =
                 "answers_through (left) = durable tip on best, the block on a side branch";
             assert_eq!(answers, reach, "{at_block} (on best: {on_best}): {message}");
-            let expected =
-                oracles.entry(through.hash).or_insert_with(|| oracle(&blocks.blocks(through)));
+            let expected = oracles.entry(through.hash).or_insert_with(|| oracle(blocks, through));
             let (_, expected) =
                 expected.iter().find(|(each, _)| each == kind).expect("every index");
             let got = tables(&view);
@@ -201,6 +237,14 @@ impl Pipeline {
         let mut follower = FinalizedFollower::new(chain.clone(), balancer.clone(), lookahead);
         let mut nfs = Nfs::new(chain.clone(), balancer.clone(), params, DEPTH, lookahead);
         let mut fees = FeeWiring::new(kinds.contains(&IndexKind::CompactBlock).then_some(queue));
+        #[cfg(feature = "lcp-v2")]
+        if kinds.contains(&IndexKind::CompactBlockV2) {
+            fees.compact_block_v2(queue);
+        }
+        #[cfg(feature = "verification")]
+        if kinds.contains(&IndexKind::VerificationV2) {
+            fees.verification_v2(queue, params.schedule);
+        }
         let (mut writers, mut handles) = (tokio::task::JoinSet::new(), Vec::new());
         for &kind in kinds {
             let store =

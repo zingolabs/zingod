@@ -100,7 +100,7 @@ impl World {
     /// `BOTH` durable at `durable`
     fn durable(&self, durable: [BlockHash; 2]) -> Input<BlockHeight> {
         let tips = BOTH.into_iter().zip(durable).map(|(kind, hash)| (kind, Some(self.at(hash))));
-        Input::Durable(tips.collect())
+        Input::durable(tips.collect())
     }
 
     /// `input`, then every fetch and fold answered honestly (payload = height) unless held
@@ -352,7 +352,7 @@ fn a_core_with_no_index_panics() {
 fn durable_tips_for_other_indexes_panic() {
     let others = [(IndexKind::TxidLocation, None), (IndexKind::UtxoSet, None)];
     let tips: DurableTips = others.into_iter().collect();
-    World::new().serving_a6().step(Input::Durable(tips));
+    World::new().serving_a6().step(Input::durable(tips));
 }
 
 #[test]

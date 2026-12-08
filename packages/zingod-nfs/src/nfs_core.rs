@@ -55,8 +55,28 @@ struct Shown {
 pub(crate) enum Input<F> {
     Chain(Arc<HeaderChainSnapshot>),
     Body(Checked),
-    Folded { at: BlockRef, covers: IndexSet, folded: Arc<F> },
+    Folded {
+        at: BlockRef,
+        covers: IndexSet,
+        folded: Arc<F>,
+    },
+    #[cfg(not(feature = "lcp-v2"))]
     Durable(DurableTips),
+    /// boxed (a 7th index's tips past `clippy::large_enum_variant`)
+    #[cfg(feature = "lcp-v2")]
+    Durable(Box<DurableTips>),
+}
+
+impl<F> Input<F> {
+    #[cfg(not(feature = "lcp-v2"))]
+    pub(crate) fn durable(tips: DurableTips) -> Self {
+        Self::Durable(tips)
+    }
+
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) fn durable(tips: DurableTips) -> Self {
+        Self::Durable(Box::new(tips))
+    }
 }
 
 /// - `Fold.parent` = `None`: fold on the durable stores at the root
@@ -109,7 +129,10 @@ impl<F> NfsCore<F> {
             Input::Chain(chain) => self.chain = Some(chain),
             Input::Body(body) => self.body(body),
             Input::Folded { at, covers, folded } => self.folded(at, covers, folded),
+            #[cfg(not(feature = "lcp-v2"))]
             Input::Durable(tips) => self.durable(tips),
+            #[cfg(feature = "lcp-v2")]
+            Input::Durable(tips) => self.durable(*tips),
         }
         let Some(chain) = self.chain.clone() else { return out };
         if !self.active(&chain) {

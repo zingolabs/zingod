@@ -170,6 +170,22 @@ fn at<V: View>(
 #[derive(Clone)]
 pub struct Views<V> {
     indexes: PerIndex<(V, Overlay)>,
+    #[cfg(feature = "verification")]
+    schedule: Option<LocalNetwork>,
+}
+
+#[cfg(feature = "verification")]
+impl<V> Views<V> {
+    /// A fold's parent under `schedule` (verification-v2's fold: history trees start per upgrade)
+    pub(crate) fn scheduled(mut self, schedule: LocalNetwork) -> Self {
+        self.schedule = Some(schedule);
+        self
+    }
+
+    /// panics: never [`scheduled`](Self::scheduled)
+    pub(crate) fn schedule(&self) -> LocalNetwork {
+        self.schedule.expect("verification-v2 folds on scheduled views")
+    }
 }
 
 impl<V: View> Views<V> {
@@ -190,7 +206,11 @@ impl<V: View> Views<V> {
             }),
         };
         let indexes = durable.iter().map(|(kind, view)| (kind, (view.clone(), layer(kind, view))));
-        Self { indexes: indexes.collect() }
+        Self {
+            indexes: indexes.collect(),
+            #[cfg(feature = "verification")]
+            schedule: None,
+        }
     }
 
     /// Each enabled index: its layer + its reader through it, fold order
@@ -238,6 +258,38 @@ impl<V: View> NfsPublication<V> {
             let (at, parent) = (block.block_ref(), block.header().prev_hash);
             let folded = Arc::new(Folded { layers: PerIndex::default() });
             graph.insert(Node { at, parent, block: Arc::clone(block), folded });
+        }
+        let tip = above_root.last().map_or(root, |block| block.block_ref());
+        Self::new(chain, tip, Some(root), params, views, graph)
+    }
+}
+
+/// Seam fixtures: records above the durable views, in RAM layers (light client protocol v2 tests)
+#[cfg(all(any(test, feature = "testing"), feature = "lcp-v2"))]
+impl<V: View + zingod_persistence::SequenceRead + zingod_persistence::MapRead> NfsPublication<V> {
+    /// [`fixed_above`](Self::fixed_above), each block folded by every index into its layer (as
+    /// the NFS folds): the served tip reads `above_root` from layers, the rest from `durable`
+    pub fn fixed_folded(
+        chain: Arc<HeaderChainSnapshot>,
+        root: BlockRef,
+        above_root: &[Arc<Block>],
+        params: ChainParams,
+        durable: impl IntoIterator<Item = (IndexKind, V)>,
+    ) -> Self {
+        let views: PerIndex<V> = durable.into_iter().collect();
+        let covers = views.iter().map(|(kind, _)| kind).collect();
+        let (mut graph, mut layers) = (Graph::new(), PerIndex::default());
+        let mut height = root.height;
+        for block in above_root {
+            let parent = Views::at(&views, &layers, Some(height));
+            #[cfg(feature = "verification")]
+            let parent = parent.scheduled(params.schedule);
+            let folded = crate::fold::fold_block(&parent, block, covers).expect("canonical block");
+            (layers, height) = (folded.layers.clone(), block.header().height);
+            let (at, prev) = (block.block_ref(), block.header().prev_hash);
+            let node =
+                Node { at, parent: prev, block: Arc::clone(block), folded: Arc::new(folded) };
+            graph.insert(node);
         }
         let tip = above_root.last().map_or(root, |block| block.block_ref());
         Self::new(chain, tip, Some(root), params, views, graph)

@@ -40,6 +40,17 @@ tasks.spawn(nfs.run(cancel));                          // Err: Fold | IndexGone
 - Every index by kind, one match per question (`indexes.rs`): `schema`, `write_buffer`, `fold`,
   `writer`. A new index = one arm in each + its `Views` reader.
 - `FeeWiring`: utxo-set's fees → compact-block's writer, paired inside `writer`.
+- Feature `lcp-v2` (off by default): `FeeWiring::compact_block_v2(queue)` also
+  subscribes compact-block-v2 to the fees and to tree-state's `TreeNodeSink`. Without that call,
+  tree-state runs plain `run` and collects no nodes. In `fold_block`, tree-state keeps its nodes
+  only while a v2 index is covered, and a producer already durable at the block is read
+  back. `fold` does not handle compact-block-v2 (it panics); use `fold_compact_block_v2` with
+  both inputs. Reader: `Views::compact_block_v2`.
+- Feature `verification` (off by default; brings `lcp-v2`): `FeeWiring::verification_v2(queue,
+  schedule)`, called after `compact_block_v2`, also subscribes verification-v2 to tree-state's
+  nodes; only then does tree-state's writer attach each tree's root. In `fold_block` the roots
+  are read off tree-state as of the block. `fold` does not handle verification-v2 (it panics);
+  use `fold_verification_v2` with nodes carrying their roots. Reader: `Views::verification_v2`.
 
 ## Readers: `NfsPublication` → `IndexesAtBlock`
 
