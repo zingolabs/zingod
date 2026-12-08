@@ -1,17 +1,17 @@
-//! Mainnet light-wallet index: built from empty to the live tip, then held to zebra
+//! Mainnet light-wallet index: built from empty over a frozen chain, then held to zebra at its pin
 //!
 //! - zebra = optimized fork (`elicbarbieri/zebra` `perf/indexer-block-range-v7`: v7.0.0 + lazy point
-//!   decompression, stored-bytes `GetBlockRange`), restored at `NU7_MAINNET`, following mainnet
+//!   decompression, stored-bytes `GetBlockRange`), restored at `NU7_MAINNET`, peerless (serves its
+//!   pin, downloads + verifies nothing) → build time = zingod's alone
 //! - `index`: blocks over zebrad's indexer gRPC (`validator_client = "grpc"`), the rest over
-//!   JSON-RPC; at completion each index held to zebra + `zingod verify`
+//!   JSON-RPC; at completion (at rest on the pin) each index held to zebra + `zingod verify`
 //! - Throughout: every 5 s the durable tip's block + trees vs zebra; durable extents never shrink
 //!
 //! `ztest sync start zingod_index_construction`
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use serde_json::{json, Value};
@@ -20,19 +20,12 @@ use ztest::prelude::*;
 use ztest::snapshots::NU7_MAINNET;
 use ztest::sync::Severity::Fatal;
 use ztest::sync::{hours, mins, secs, Op, OpSet, SyncOutcome, SyncRunner};
-use ztest::zebrad_sync::SyncBudget;
-use ztest::Empty;
 use ztest::{sync_ensure, sync_fail};
 
 // ── topology ──────────────────────────────────────────────────────────────────────────────────
 
-/// Over tailscale (office IP = no public peers)
-/// - zingo-infra `golden-mainnet` via tekau NodePort
-/// - `elicb-home-server` zebrad's reserved tailnet listener (public 8233 inbound full)
-const TRUSTED_MAINNET_P2P: [&str; 2] =
-    ["tekau.vaquita-altair.ts.net:30233", "elicb-home-server-zebra.vaquita-altair.ts.net:8234"];
-/// Snapshot restores 277 GiB; zebrad appends past the pin
-const CHAIN_DISK_GIB: u64 = 320;
+/// Peerless zebrad = block reads + RocksDB (nothing downloads or verifies)
+const ZEBRA_CORES: u64 = 2;
 /// UNMEASURED: compact-block + tree-state + transparent files for the whole chain
 const INDEX_DISK_GIB: u64 = 160;
 /// Set on zingod, not mirrored from its default
@@ -46,13 +39,6 @@ const MERGE_MIB_PER_SEC: NonZeroU32 = NonZeroU32::new(300).expect("non-zero");
 /// - gRPC: ceil(72 / 20) = 4 HTTP/2 connections (zebrad admits 20 streams per connection)
 /// - ≤ 100: zebra's jsonrpsee server refuses connection 101+ with HTTP 429 (JSON-RPC: the rest)
 const VALIDATOR_CONNECTIONS: NonZeroU32 = NonZeroU32::new(72).expect("non-zero");
-/// zebrad's catch-up past the pin: 4 verify threads of its 6 cores (rest = zingod's block reads +
-/// RocksDB); verify + download depth = zebra's defaults
-const ZEBRA_SYNC_BUDGET: SyncBudget = SyncBudget {
-    verify_threads: NonZeroU32::new(4),
-    full_verify_blocks: NonZeroU32::new(20).expect("non-zero"),
-    download_blocks: NonZeroU32::new(50).expect("non-zero"),
-};
 /// Above any mainnet address (pool payouts hold millions of receives): the oracle holds whole
 /// histories to zebra; the budget's own refusal = unit-tested in zingod-index-transparent-address
 const MAX_ADDRESS_ROWS: NonZeroU32 = NonZeroU32::new(1_000_000_000).expect("non-zero");
@@ -64,36 +50,16 @@ const INDEX_CAP: Duration = hours(48);
 const READY_WINDOW: Duration = mins(20);
 /// First minutes = zebrad opening a 277 GiB state, not indexing
 const STALL_WINDOW: Duration = mins(15);
-/// Seeding = DNS + handshake; never latching = a peerless zebrad serving its pin
-const PEERING_WINDOW: Duration = mins(10);
-/// Peers but still on the pin = handshakes that never turn into block download
-const SNAPSHOT_EXIT_WINDOW: Duration = mins(30);
-/// zingod trails a moving zebra by one poll batch
+/// Served = pin ahead of the last partial batch below the finalized boundary; UNMEASURED
 const TERMINAL_WINDOW: Duration = mins(30);
-/// Zebrad may still be closing the pin → tip gap at completion
-const NETWORK_CATCHUP_WINDOW: Duration = hours(3);
-/// Sequential read of every committed byte against its page checksums; UNMEASURED
-const VERIFY_TIMEOUT: Duration = hours(3);
+/// Sequential read of every committed byte against its page checksums
+/// - ~7 min for ~85 GB on `zingod_indexv2_construction` (≈ 12 GB/min) → `INDEX_DISK_GIB` full = 13 min
+const VERIFY_TIMEOUT: Duration = mins(30);
 
-// ── live-chain tolerances ─────────────────────────────────────────────────────────────────────
+// ── comparison heights ────────────────────────────────────────────────────────────────────────
 
-/// No block for 15 min ≈ e^-12 at 75 s spacing, e^-36 at 25 s → an older tip = zebra still catching up
-const LIVE_TIP_AGE: Duration = mins(15);
-/// Chain motion between two reads: 3 blocks at 75 s (absorbs a burst), 9 at NU7's 25 s
-const CHAIN_MOTION_WINDOW: Duration = secs(225);
-/// Target spacing before NU7 (Blossom) and from it (ZIP 218)
-const PRE_NU7_SPACING: Duration = secs(75);
-const NU7_SPACING: Duration = secs(25);
-/// NU7's consensus branch id: its `getblockchaininfo` upgrades key
-const NU7_BRANCH: &str = "77190ad9";
-/// Below both tips for zebra comparisons (a live tip can reorg under one)
-const REORG_MARGIN: u32 = 10;
-/// Tries for a transparent comparison over a window where both tips held still
-const STILL_WINDOW_ATTEMPTS: u32 = 12;
 /// Each side of the durable extent (files → non-finalized state seam)
 const SEAM_BLOCKS: u32 = 50;
-/// Opening batch + arrivals; < 75 s spacing → most reads see no new block
-const MEMPOOL_READ: Duration = secs(30);
 
 const FETCHED_OPS: [Op; 6] = [
     Op::TransparentIn,
@@ -107,12 +73,12 @@ const FETCHED_OPS: [Op; 6] = [
 #[ztest::needs(NU7_MAINNET)]
 #[ztest::sync_test(
     name = "zingod_index_construction",
-    description = "light-wallet indexes built from empty to the live mainnet tip, then held to zebra",
+    description = "light-wallet indexes built from empty over a frozen mainnet chain, then held to zebra at its pin",
     subject = indexer,
     timeout = "60h",
     qos = sync,
-    footprint = "16c/20Gi",
-    tags = ["mainnet", "zingod", "index", "light-wallet", "nu7", "live-tip"],
+    footprint = "12c/20Gi",
+    tags = ["mainnet", "zingod", "index", "light-wallet", "nu7", "frozen-chain"],
 )]
 async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
     let topology = run.topology(|t| {
@@ -125,11 +91,9 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
                 dockerfile = "docker/Dockerfile",
                 version = "7.0.0"
             )
-            .sync_budget(ZEBRA_SYNC_BUDGET)
             .indexer()
-            .follow_from(NU7_MAINNET, TRUSTED_MAINNET_P2P)
-            .disk(Disk::gib(CHAIN_DISK_GIB))
-            .resources(Cpu::cores(6), Mem::gib(10)),
+            .snapshot(NU7_MAINNET)
+            .resources(Cpu::cores(ZEBRA_CORES), Mem::gib(10)),
         );
         let zingod = t.add_indexer(
             dev!(Indexer::Zingod, "../../Dockerfile", context = "../..")
@@ -149,10 +113,18 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
         Ok(run) => run,
         Err(e) => return e.into(),
     };
-    let pinned_tip = run.chain().tip_height;
+    let pin = run.chain().tip_height;
 
     // ── throughout ────────────────────────────────────────────────────────────────────────────
 
+    // Peerless → nothing may move zebra: every comparison below reads one fixed chain
+    run.throughout().always("validator_holds_the_pin", Fatal).every(secs(30)).check(
+        async move |_, (zebra, _)| {
+            let tip = u32::from(zebra.chain_height().await?);
+            sync_ensure!(tip == pin, "zebra serves {tip}, restored at {pin}");
+            Ok(())
+        },
+    );
     // Durable = survived an fsync → no reorg, reset or restart takes it back
     let durable = Cell::new([None::<u32>; ZingodIndex::ALL.len()]);
     run.throughout().always("durable_extents_never_shrink", Fatal).every(secs(30)).check(
@@ -220,14 +192,6 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
         .eventually("index_advances", Fatal)
         .window(STALL_WINDOW)
         .check(async |s, _| Ok(s.progressed_within(STALL_WINDOW)));
-    index
-        .eventually("validator_found_peers", Fatal)
-        .window(PEERING_WINDOW)
-        .check(async |_, (zebra, _)| Ok(zebra.has_peers().await? == Health::Ok));
-    index
-        .eventually("validator_left_the_snapshot", Fatal)
-        .window(SNAPSHOT_EXIT_WINDOW)
-        .check(async move |_, (zebra, _)| Ok(u32::from(zebra.chain_height().await?) > pinned_tip));
     index.sometimes("fetched_past_the_newest_activation").check(async |s, (zebra, _)| {
         let info = zebra.json_rpc().await?.call_value("getblockchaininfo", json!([])).await?;
         let upgrades = info["upgrades"].as_object().context("getblockchaininfo: no upgrades")?;
@@ -249,54 +213,24 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
             Ok(())
         },
     );
-    // zingod's target = zebra's tip → without this, "zingod at the tip" = "wherever zebra stalled"
-    index.at_completion("validator_at_network_tip", Fatal).within(NETWORK_CATCHUP_WINDOW).check(
-        async |_, (zebra, _)| {
-            let client = zebra.json_rpc().await?;
-            let info = client.call_value("getblockchaininfo", json!([])).await?;
-            let tip = info["bestblockhash"].as_str().context("getblockchaininfo: no tip hash")?;
-            let header = client.call_value("getblockheader", json!([tip])).await?;
-            let mined = header["time"].as_u64().with_context(|| format!("tip {tip}: no time"))?;
-            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
-            let age = secs(now.saturating_sub(mined));
-            sync_ensure!(age <= LIVE_TIP_AGE, "zebra's tip {tip} mined {age:?} ago");
-            Ok(())
-        },
-    );
-    index.at_completion("served_tip_is_the_validator_tip", Fatal).within(TERMINAL_WINDOW).check(
-        async |_, (zebra, zingod)| {
+    // Lower than `pin - FINALISED_DEPTH` = a partial batch left unwritten at the bulk→tip transition
+    index.at_completion("at_rest_on_the_pin", Fatal).within(TERMINAL_WINDOW).check(
+        async move |_, (_, zingod)| {
             let served = u32::from(zingod.latest_block_height().await?);
-            let durable = zingod.finalized_height(ZingodIndex::CompactBlock).await?;
-            let durable = durable.context("compact-block index published no durable extent")?;
-            let tip = u32::from(zebra.chain_height().await?);
-            let info = zebra.json_rpc().await?.call_value("getblockchaininfo", json!([])).await?;
-            let spacing = match info["upgrades"][NU7_BRANCH]["status"].as_str() {
-                Some("active") => NU7_SPACING,
-                _ => PRE_NU7_SPACING,
-            };
-            let slack = u32::try_from(CHAIN_MOTION_WINDOW.as_secs() / spacing.as_secs())?;
-            sync_ensure!(served <= tip, "zingod serves {served}, above zebra's tip {tip}");
-            sync_ensure!(
-                tip - served <= slack,
-                "zingod serves {served}, zebra {tip} (slack {slack} at {spacing:?} spacing)"
-            );
-            let (lag, bound) = (tip - durable, FINALISED_DEPTH + slack);
-            sync_ensure!(lag <= bound, "durable {lag} behind tip {tip} (bound {bound})");
+            let mut durable = Vec::new();
+            for ix in ZingodIndex::ALL {
+                durable.push((ix, zingod.finalized_height(ix).await?));
+            }
+            let floor = Some(pin - FINALISED_DEPTH);
+            let want: Vec<_> = ZingodIndex::ALL.into_iter().map(|ix| (ix, floor)).collect();
+            sync_ensure!(served == pin, "zingod serves {served}, pin {pin}");
+            sync_ensure!(durable == want, "durable extents\n  got:  {durable:?}\n  want: {want:?}");
             Ok(())
         },
     );
-    // Height = zingod's own served tip (bracketed: the live tip moves); chain from zingod's config;
-    // activation + branch from zebra
-    index.at_completion("lightd_info_is_zebras", Fatal).check(async |_, (zebra, zingod)| {
-        let before = u64::from(u32::from(zingod.latest_block_height().await?));
+    // Chain from zingod's config, height = its own served tip; activation + branch from zebra
+    index.at_completion("lightd_info_is_zebras", Fatal).check(async move |_, (zebra, zingod)| {
         let info = zingod.indexer_info().await?;
-        let after = u64::from(u32::from(zingod.latest_block_height().await?));
-        let height = info.block_height;
-        sync_ensure!(
-            (before..=after).contains(&height),
-            "height {height}, served {before}..={after}"
-        );
-
         let truth = zebra.json_rpc().await?.call_value("getblockchaininfo", json!([])).await?;
         let sapling = truth["upgrades"]
             .as_object()
@@ -307,15 +241,18 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
             truth["chain"].as_str().context("getblockchaininfo: no chain")?,
             sapling,
             truth["consensus"]["chaintip"].as_str().context("getblockchaininfo: no branch")?,
+            u64::from(pin),
         );
         let from_zingod = (
             info.chain_name.as_str(),
             info.sapling_activation_height,
             info.consensus_branch_id.as_str(),
+            info.block_height,
         );
         sync_ensure!(
             from_zingod == from_zebra,
-            "(chain, sapling activation, branch)\n  zingod: {from_zingod:?}\n  zebra: {from_zebra:?}"
+            "(chain, sapling activation, branch, height)\n  zingod: {from_zingod:?}\n  zebra: \
+             {from_zebra:?}"
         );
         Ok(())
     });
@@ -347,28 +284,26 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
         }
         Ok(())
     });
-    // Ladder = every activation ±1 (zebra's own schedule), both ends, geometric back from the top
-    // - top < `FINALISED_DEPTH` below the tip → the non-finalized state answers, not only files
+    // Ladder = every activation ±1 (zebra's own schedule), both ends, geometric back from the pin
+    // - top `FINALISED_DEPTH` blocks → the non-finalized state answers, not only files
     index.at_completion("ladder_blocks_and_trees_are_zebras", Fatal).check(
-        async |_, (zebra, zingod)| {
+        async move |_, (zebra, zingod)| {
             let client = zebra.json_rpc().await?;
             let reference = Zebra::new(client.clone());
-            let served = u32::from(zingod.latest_block_height().await?);
-            let top = served.min(u32::from(zebra.chain_height().await?)) - REORG_MARGIN;
             let info = client.call_value("getblockchaininfo", json!([])).await?;
             let upgrades =
                 info["upgrades"].as_object().context("getblockchaininfo: no upgrades")?;
-            let mut ladder = vec![1, top];
+            let mut ladder = vec![1, pin];
             for at in upgrades.values().filter_map(|upgrade| upgrade["activationheight"].as_u64()) {
                 let at = at as u32;
                 ladder.extend([at.saturating_sub(1), at, at + 1]);
             }
             let mut back = 1;
-            while back < top {
-                ladder.push(top - back);
+            while back < pin {
+                ladder.push(pin - back);
                 back = back.saturating_mul(4);
             }
-            ladder.retain(|height| (1..=top).contains(height));
+            ladder.retain(|height| (1..=pin).contains(height));
             ladder.sort_unstable();
             ladder.dedup();
 
@@ -399,9 +334,7 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
             let reference = Zebra::new(zebra.json_rpc().await?);
             let durable = zingod.finalized_height(ZingodIndex::CompactBlock).await?;
             let durable = durable.context("compact-block index published no durable extent")?;
-            let served = u32::from(zingod.latest_block_height().await?);
-            let top = served.min(reference.tip().await?) - REORG_MARGIN;
-            let (start, end) = (durable - SEAM_BLOCKS, (durable + SEAM_BLOCKS).min(top));
+            let (start, end) = (durable - SEAM_BLOCKS, durable + SEAM_BLOCKS);
             let blocks = match zingod
                 .get_block_range(BlockHeight::from_u32(start), BlockHeight::from_u32(end))
                 .await
@@ -426,112 +359,32 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
             Ok(())
         },
     );
-    // Judged across a read both tips held still (a new block ends the stream, empties the pool)
-    // - held by zebra before + after the read = streamed; streamed = held by zebra before or after
-    index.at_completion("mempool_stream_is_zebras", Fatal).within(TERMINAL_WINDOW).check(
-        async |_, (zebra, zingod)| {
-            let reference = Zebra::new(zebra.json_rpc().await?);
-            let tips = async || {
-                let served = u32::from(zingod.latest_block_height().await?);
-                anyhow::Ok((served, reference.tip().await?))
-            };
-            let before_tips = tips().await?;
-            let before: BTreeSet<String> = match reference.mempool().await {
-                Ok(listed) => listed.into_iter().collect(),
-                Err(e) => sync_fail!("zebra getrawmempool (mempool still off?): {e}"),
-            };
-            let opened = zingod.grpc_client().await?.raw().get_mempool_stream(Empty {}).await;
-            let mut stream = match opened {
-                Ok(response) => response.into_inner(),
-                // refused until a trusted validator holds the verified tip (end of a catch-up)
-                Err(status) => sync_fail!("zingod GetMempoolStream refused: {status}"),
-            };
-            let until = tokio::time::Instant::now() + MEMPOOL_READ;
-            let mut streamed = BTreeSet::new();
-            let ended = loop {
-                match tokio::time::timeout_at(until, stream.message()).await {
-                    Err(_) => break false,
-                    Ok(Ok(Some(tx))) => {
-                        streamed.insert(tx.data);
-                    }
-                    Ok(Ok(None)) => break true,
-                    Ok(Err(status)) => sync_fail!("zingod GetMempoolStream: {status}"),
-                }
-            };
-            let after: BTreeSet<String> = match reference.mempool().await {
-                Ok(listed) => listed.into_iter().collect(),
-                Err(e) => sync_fail!("zebra getrawmempool (mempool still off?): {e}"),
-            };
-            let after_tips = tips().await?;
-            if after_tips != before_tips {
-                sync_fail!("tips moved during the read: {before_tips:?} -> {after_tips:?}");
+    // Coinbase recipients at every activation + the pin = funded addresses spanning every era
+    // - Frozen chain → compared directly (no address gains an output mid-read)
+    index.at_completion("coinbase_balances_are_zebras", Fatal).check(
+        async move |_, (zebra, zingod)| {
+            let client = zebra.json_rpc().await?;
+            let info = client.call_value("getblockchaininfo", json!([])).await?;
+            let upgrades =
+                info["upgrades"].as_object().context("getblockchaininfo: no upgrades")?;
+            let activations = upgrades
+                .values()
+                .filter(|upgrade| upgrade["status"] == "active")
+                .filter_map(|upgrade| upgrade["activationheight"].as_u64());
+            let mut addresses = Vec::new();
+            for at in activations.chain([u64::from(pin)]) {
+                let block = client.call_value("getblock", json!([at.to_string(), 2])).await?;
+                let coinbase =
+                    block["tx"][0]["vout"].as_array().context("getblock: no coinbase")?;
+                addresses.extend(coinbase.iter().filter_map(|output| {
+                    let key = &output["scriptPubKey"];
+                    key["addresses"][0].as_str().or(key["address"].as_str()).map(str::to_owned)
+                }));
             }
-            sync_ensure!(!ended, "GetMempoolStream ended with no new block at {after_tips:?}");
+            addresses.sort_unstable();
+            addresses.dedup();
+            anyhow::ensure!(!addresses.is_empty(), "no transparent coinbase recipient found");
 
-            let mut held = BTreeSet::new();
-            for txid in before.intersection(&after) {
-                match reference.raw_transaction(txid).await {
-                    Ok(raw) => held.insert(raw),
-                    Err(e) => sync_fail!("zebra getrawtransaction {txid} (evicted?): {e}"),
-                };
-            }
-            let missing = held.difference(&streamed).count();
-            sync_ensure!(
-                missing == 0,
-                "{missing} of {} txs zebra held throughout never streamed",
-                held.len()
-            );
-            let mut known = held;
-            for txid in before.symmetric_difference(&after) {
-                if let Ok(raw) = reference.raw_transaction(txid).await {
-                    known.insert(raw);
-                }
-            }
-            let phantom = streamed.difference(&known).count();
-            sync_ensure!(
-                phantom == 0,
-                "{phantom} of {} streamed txs zebra never held",
-                streamed.len()
-            );
-            Ok(())
-        },
-    );
-    // Coinbase recipients at every activation + near the tip = funded addresses spanning every era
-    // - Judged only across a window both tips held still (a live address can gain an output)
-    index.at_completion("coinbase_balances_are_zebras", Fatal).check(async |_, (zebra, zingod)| {
-        let client = zebra.json_rpc().await?;
-        let served = u32::from(zingod.latest_block_height().await?);
-        let top = served.min(u32::from(zebra.chain_height().await?)) - REORG_MARGIN;
-        let info = client.call_value("getblockchaininfo", json!([])).await?;
-        let upgrades = info["upgrades"].as_object().context("getblockchaininfo: no upgrades")?;
-        let activations = upgrades
-            .values()
-            .filter(|upgrade| upgrade["status"] == "active")
-            .filter_map(|upgrade| upgrade["activationheight"].as_u64());
-        let mut addresses = Vec::new();
-        for at in activations.chain([u64::from(top)]) {
-            let block = client.call_value("getblock", json!([at.to_string(), 2])).await?;
-            let coinbase = block["tx"][0]["vout"].as_array().context("getblock: no coinbase")?;
-            addresses.extend(coinbase.iter().filter_map(|output| {
-                let key = &output["scriptPubKey"];
-                key["addresses"][0].as_str().or(key["address"].as_str()).map(str::to_owned)
-            }));
-        }
-        addresses.sort_unstable();
-        addresses.dedup();
-        anyhow::ensure!(!addresses.is_empty(), "no transparent coinbase recipient found");
-
-        let tips = async || {
-            let served = zingod.latest_block_height().await.ok().map(u32::from);
-            (served, zebra.chain_height().await.ok().map(u32::from))
-        };
-        for _ in 0..STILL_WINDOW_ATTEMPTS {
-            let before = tips().await;
-            if before.0.is_none() || before.0 != before.1 {
-                tokio::time::sleep(secs(5)).await;
-                continue;
-            }
-            let mut first_difference = None;
             for address in &addresses {
                 let balance = match zingod.get_taddress_balance(vec![address.clone()]).await {
                     Ok(balance) => i64::from(balance),
@@ -573,28 +426,21 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
                 utxos.sort_unstable();
                 let from_zebra = (balance, utxos);
 
-                if from_zingod != from_zebra && first_difference.is_none() {
-                    let utxo = from_zingod.1.iter().zip(&from_zebra.1).find(|(s, t)| s != t);
-                    first_difference = Some(format!(
-                        "{address}: balance zingod {} zebra {}; utxos zingod {} zebra {}; \
-                             first differing (zingod, zebra) {utxo:?}",
-                        from_zingod.0,
-                        from_zebra.0,
-                        from_zingod.1.len(),
-                        from_zebra.1.len()
-                    ));
-                }
+                let utxo = from_zingod.1.iter().zip(&from_zebra.1).find(|(s, t)| s != t);
+                sync_ensure!(
+                    at = pin,
+                    from_zingod == from_zebra,
+                    "{address}: balance zingod {} zebra {}; utxos zingod {} zebra {}; first \
+                     differing (zingod, zebra) {utxo:?}",
+                    from_zingod.0,
+                    from_zebra.0,
+                    from_zingod.1.len(),
+                    from_zebra.1.len()
+                );
             }
-            if tips().await != before {
-                continue;
-            }
-            if let Some(detail) = first_difference {
-                sync_fail!(at = before.1.unwrap_or_default(), "{detail}");
-            }
-            return Ok(());
-        }
-        anyhow::bail!("no still window in {STILL_WINDOW_ATTEMPTS} tries")
-    });
+            Ok(())
+        },
+    );
     // Durable extents read first → the walk (files only grow) must reach at least them
     index.at_completion("index_files_verify_clean", Fatal).check(async |_, (_, zingod)| {
         let mut floors = Vec::new();
