@@ -85,6 +85,23 @@ fold(&parent, &block, &mut out)?;          // block = next above parent's tip
   its block. Every leaf is decoded before any hashing. Parent nodes that do not
   rebuild a frontier panic (our own write).
 
+## Feature `lcp-v2`
+
+Off by default. With it on, tree-state also feeds
+[`zingod-index-compact-block-v2`](../zingod-index-compact-block-v2/usage.md):
+
+- Levels 8–31 keep every node, not only even-indexed ones (store `FORMAT` 2; a directory
+  written without the feature is refused at open). That is about 1/256 more node writes. A held block's completed
+  nodes can then be read back without hashing.
+- `run_with_nodes(blocks, sink, roots)` = `run` + one `BlockTreeNodes` per step into the
+  `TreeNodeSink`. Fresh blocks' nodes come off the deltas `fold_run` already produced (no
+  second hashing pass). Held blocks' nodes are read back with `block_tree_nodes`.
+- `fold_with_nodes` = `fold` + that block's nodes (the NFS fold at the tip).
+- With `roots` set, each item also carries every tree's
+  root after its block (`TreeStateReader::tree_roots`, hashed only for a tree the block grew).
+  The verification-v2 index reads them.
+- zingod calls `run_with_nodes` only when `index.compact_block_v2` is enabled; otherwise `run`.
+
 ## Serving
 
 Routes read through one `GrpcSnapshot` per request (`at.views().tree_state()`,

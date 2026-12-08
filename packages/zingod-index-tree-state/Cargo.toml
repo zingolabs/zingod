@@ -28,3 +28,8 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints.rust]
 unreachable_pub = "warn"
+
+[features]
+# every node at levels 8..=31 retained (store FORMAT 2) + per-block completed nodes for
+# compact-block-v2
+lcp-v2 = ["zingod-primitives/lcp-v2", "zingod-sync/lcp-v2"]

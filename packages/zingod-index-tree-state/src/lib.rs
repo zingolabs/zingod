@@ -8,15 +8,24 @@ mod heights;
 mod nodes;
 mod reader;
 mod serve;
+#[cfg(feature = "lcp-v2")]
+mod streamed;
 mod subtrees;
 mod tables;
 mod writer;
 
 pub use reader::TreeStateReader;
 pub use serve::ServeError;
+#[cfg(feature = "lcp-v2")]
+pub use streamed::fold_with_nodes;
 pub use writer::{fold, FoldError, TreeStateIndexWriter};
 
+#[cfg(not(feature = "lcp-v2"))]
 const FORMAT: u16 = 1;
+
+/// Levels 8..=31 retain every index (a default build's directory = refused at open)
+#[cfg(feature = "lcp-v2")]
+const FORMAT: u16 = 2;
 
 const TABLES: Tables = Tables::new(&tables::SEQUENCES, &[]);
 

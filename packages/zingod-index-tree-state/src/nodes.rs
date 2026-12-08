@@ -3,9 +3,12 @@
 //! - `l00` = every leaf (a leaf sits at either parity)
 //! - `l01`..`l31` = even index only
 //! - odd internal index never retained (an ommer = sibling of a right child = a left child = even)
+//! - `lcp-v2`: `l08`..`l31` = every index (held blocks' completed nodes read back)
 
 use incrementalmerkletree::Address;
 use zcash_primitives::merkle_tree::HashSer;
+#[cfg(feature = "lcp-v2")]
+use zingod_primitives::types::FIRST_STREAMED_LEVEL;
 
 /// Bytes per node (all three pool node types serialize to 32)
 pub(crate) const NODE: usize = 32;
@@ -22,7 +25,9 @@ pub(crate) fn slot(addr: Address) -> Option<Slot> {
 
     match level {
         0 => Some((0, index)),
-        1..=31 if index.is_multiple_of(2) => Some((level, index / 2)),
+        #[cfg(feature = "lcp-v2")]
+        FIRST_STREAMED_LEVEL..MERKLE_DEPTH => Some((level, index)),
+        1..MERKLE_DEPTH if index.is_multiple_of(2) => Some((level, index / 2)),
         _ => None,
     }
 }
@@ -45,6 +50,8 @@ mod tests {
     use incrementalmerkletree::Position;
 
     /// Leaf = own position, even internal index halved, odd internal + root = none
+    ///
+    /// - `lcp-v2`: levels 8..=31 every index
     #[test]
     fn a_node_address_maps_to_its_retained_slot() {
         #[rustfmt::skip]
@@ -53,6 +60,14 @@ mod tests {
             (0u8, 9u64, Some((0u8, 9u64))),
             (1,   4,    Some((1, 2))),
             (1,   5,    None),
+            (7,   6,    Some((7, 3))),
+            (7,   7,    None),
+            #[cfg(feature = "lcp-v2")]
+            (8,   6,    Some((8, 6))),
+            #[cfg(feature = "lcp-v2")]
+            (8,   7,    Some((8, 7))),
+            #[cfg(feature = "lcp-v2")]
+            (31,  1,    Some((31, 1))),
             (32,  0,    None),
         ];
         for (level, index, expected) in cases {

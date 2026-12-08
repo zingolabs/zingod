@@ -90,6 +90,67 @@ impl<S: Store<View: SequenceRead>> TreeStateIndexWriter<S> {
         .await;
         publisher.publish(&store);
     }
+
+    /// [`run`](Self::run) + one [`BlockTreeNodes`] per step into `sink`, then ends it
+    ///
+    /// - fresh blocks' off their deltas, held blocks' read back (compact-block-v2 may be behind)
+    /// - `roots` = each item carries its trees' roots (read back once applied: verification's)
+    #[cfg(feature = "lcp-v2")]
+    pub async fn run_with_nodes(
+        self,
+        mut blocks: Subscription<Block>,
+        sink: zingod_sync::TreeNodeSink,
+        roots: bool,
+    ) {
+        use zingod_primitives::types::BlockTreeNodes;
+        let Self { mut store, publisher } = self;
+        let mut rooted = None;
+        while let Some(run) = blocks.next_run().await {
+            let started = Instant::now();
+            let (streamed, write);
+            (store, streamed, rooted, write) = blocking(move || {
+                let mut write = Duration::ZERO;
+                let (resent, fresh): (Vec<&Block>, Vec<&Block>) =
+                    run.blocks.iter().map(|block| &**block).partition(|block| held(&store, block));
+                let parent = TreeStateReader::new(store.applied());
+                let mut streamed: Vec<BlockTreeNodes> =
+                    resent.iter().map(|block| parent.block_tree_nodes(block)).collect();
+                let mut out: Vec<BlockChanges> =
+                    fresh.iter().map(|block| store.changes(block.block_ref())).collect();
+                let folded = fold_run(&parent, &fresh, &mut out);
+                folded.unwrap_or_else(|error| panic!("{NAME} index: {error}"));
+                streamed.extend(crate::streamed::folded_nodes(&parent, &fresh, &out));
+                for changes in out {
+                    write += apply(&mut store, changes);
+                }
+                if roots {
+                    let held = TreeStateReader::new(store.applied());
+                    for nodes in &mut streamed {
+                        let after = held.tree_roots(nodes.height, rooted.as_ref());
+                        nodes.roots = Some(after.1);
+                        rooted = Some(after);
+                    }
+                }
+                if run.ends_at_finalized_tip {
+                    write += commit(&mut store);
+                }
+                (store, streamed, rooted, write)
+            })
+            .await;
+            publisher.publish(&store);
+            for nodes in streamed {
+                sink.send(zingod_sync::Step::Apply(std::sync::Arc::new(nodes))).await;
+            }
+            ran(&store, started, write);
+        }
+        store = blocking(move || {
+            commit(&mut store);
+            store
+        })
+        .await;
+        publisher.publish(&store);
+        sink.shutdown();
+    }
 }
 
 /// `Commitment` = non-canonical field element off the wire
@@ -346,6 +407,8 @@ mod tests {
                 let block = block_of_leaf[last_leaf];
                 let kept = match level {
                     0 => Some(index),
+                    #[cfg(feature = "lcp-v2")]
+                    8.. => Some(index),
                     _ => (index % 2 == 0).then_some(index / 2),
                 };
                 if let Some(slot) = kept {
