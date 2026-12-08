@@ -340,11 +340,11 @@ async fn the_precheck_refuses_an_expired_or_undecodable_send_before_any_ask() {
     let expired = view.validate_transaction(expired).await;
     let garbage = view.validate_transaction(vec![9u8; 8]).await;
 
-    let Err(SubmitError::Rejected(SendRawTransactionError::Rejected { code, message })) = &expired
+    let Err(SubmitError::Rejected(refused @ SendRawTransactionError::Expired(message))) = &expired
     else {
-        panic!("expiry 50 at tip 50: a −25 rejection, got {expired:?}");
+        panic!("expiry 50 at tip 50: an expiry rejection, got {expired:?}");
     };
-    assert_eq!(*code, -25, "expired: {message}");
+    assert_eq!(refused.code(), -25, "expired: {message}");
     assert!(message.contains("expiry height 50"), "names the expiry: {message}");
     let garbage = garbage.err().map(|refused| refused.to_string());
     let malformed =

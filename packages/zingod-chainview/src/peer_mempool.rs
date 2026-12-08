@@ -22,9 +22,8 @@ use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::PeerTxId;
-use zingod_source::decode_transaction;
 
-use crate::admission::{admissible, NextBlock, Refused};
+use crate::admission::{admissible, prevout_values, NextBlock, Refused};
 use crate::chain_view_core::{Candidate, ChainViewCore};
 use crate::chain_view_snapshot::ChainViewSnapshot;
 use crate::ports::{PeerSource, UnspentOutputs};
@@ -131,22 +130,10 @@ pub(crate) fn judge(
     next: NextBlock,
     fetched: Vec<(PeerTxId, Bytes)>,
 ) -> Vec<(PeerTxId, Bytes, Result<Zatoshis, Refused>)> {
-    let prevouts = |inputs: &[OutPoint]| {
-        let served = utxos.values(inputs).unwrap_or_else(|| vec![None; inputs.len()]);
-        let value = |(at, served): (&OutPoint, Option<Zatoshis>)| served.or_else(|| held(view, at));
-        inputs.iter().zip(served).map(value).collect()
-    };
+    let prevouts = |inputs: &[OutPoint]| prevout_values(view, utxos, inputs);
     let judged = |(id, raw): (PeerTxId, Bytes)| {
         let fee = admissible(&raw, next, prevouts);
         (id, raw, fee)
     };
     fetched.into_iter().map(judged).collect()
-}
-
-/// `at` among the held transactions' outputs (a parent still unmined)
-fn held(view: &ChainViewSnapshot, at: &OutPoint) -> Option<Zatoshis> {
-    let parent = view.mempool.get(at.txid())?;
-    let tx = decode_transaction(parent.raw()).ok()?;
-    let index = usize::try_from(at.n()).expect("u32 fits usize");
-    tx.transparent.outputs.get(index).map(|output| output.value)
 }

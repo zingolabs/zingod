@@ -10,8 +10,11 @@ use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::value::Zatoshis;
 use zcash_protocol::TxId;
 use zcash_transparent::bundle::OutPoint;
-use zingod_primitives::types::{Fee, FeeError};
-use zingod_source::{decode_prepared, Prepared};
+use zingod_primitives::types::{Fee, FeeError, Transaction};
+use zingod_source::{decode_prepared, decode_transaction, Prepared};
+
+use crate::chain_view_snapshot::ChainViewSnapshot;
+use crate::ports::UnspentOutputs;
 
 /// What a transaction must be valid in: the block above the verified best
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,15 @@ pub(crate) fn admissible(
     let (prepared, tx) =
         decode_prepared(raw).map_err(|cause| Refused::Malformed(cause.to_string()))?;
     valid_in(&prepared, next)?;
+    paid(&tx, prevouts)
+}
+
+/// Fee `tx` leaves (`prevouts` as [`admissible`]'s; an outpoint's value never changes, so a fee
+/// that comes out = exact)
+fn paid(
+    tx: &Transaction,
+    prevouts: impl FnOnce(&[OutPoint]) -> Vec<Option<Zatoshis>>,
+) -> Result<Zatoshis, Refused> {
     let values = prevouts(&tx.transparent.inputs);
     let mut spent = Zatoshis::ZERO;
     for (at, input) in tx.transparent.inputs.iter().enumerate() {
@@ -84,6 +96,35 @@ pub(crate) fn admissible(
     match tx.fee(spent)? {
         Fee::Paid(fee) => Ok(fee),
         Fee::Coinbase => Err(Refused::Coinbase),
+    }
+}
+
+/// Each of `inputs`' values: the served UTXO set's, else a held transaction's output (a parent
+/// still unmined)
+pub(crate) fn prevout_values(
+    view: &ChainViewSnapshot,
+    utxos: &dyn UnspentOutputs,
+    inputs: &[OutPoint],
+) -> Vec<Option<Zatoshis>> {
+    let held = |at: &OutPoint| {
+        let parent = view.mempool.get(at.txid())?;
+        let tx = decode_transaction(parent.raw()).ok()?;
+        let index = usize::try_from(at.n()).expect("u32 fits usize");
+        tx.transparent.outputs.get(index).map(|output| output.value)
+    };
+    let served = utxos.values(inputs).unwrap_or_else(|| vec![None; inputs.len()]);
+    inputs.iter().zip(served).map(|(at, served)| served.or_else(|| held(at))).collect()
+}
+
+impl ChainViewSnapshot {
+    /// What `raw` pays: its fee + its ZIP 317 logical actions
+    ///
+    /// - `None` = no exact fee here: undecodable, a coinbase, overspent, or a prevout neither in
+    ///   `utxos` nor a held transaction's
+    pub fn fee_paid(&self, utxos: &dyn UnspentOutputs, raw: &[u8]) -> Option<(Zatoshis, u32)> {
+        let (prepared, tx) = decode_prepared(raw).ok()?;
+        let fee = paid(&tx, |inputs| prevout_values(self, utxos, inputs)).ok()?;
+        Some((fee, prepared.logical_actions))
     }
 }
 

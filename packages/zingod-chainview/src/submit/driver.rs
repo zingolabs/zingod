@@ -17,7 +17,7 @@ use zingod_source::{
 use zingod_traffic::TrafficBalancer;
 
 use super::policy::{Ended, Entry, Job, Pushed, Seen, Step, SubmitPolicy};
-use crate::admission::{valid_in, NextBlock};
+use crate::admission::{valid_in, NextBlock, Refused};
 use crate::chain_view_core::ChainViewCore;
 use crate::chain_view_snapshot::ChainViewSnapshot;
 use crate::error::SubmitError;
@@ -129,14 +129,16 @@ async fn check<S: ChainDataSource>(
 ///
 /// - nothing verified yet = nothing to judge against: pushed as is
 /// - code `-25` = zebrad's own for both rules (consensus-invalid)
+/// - expiry judged before the branch (`valid_in`): `Expired` = the first refusal that applies
 fn precheck(
     view: &ChainViewSnapshot,
     schedule: &LocalNetwork,
     prepared: &Prepared,
 ) -> Result<(), SendRawTransactionError> {
     let Some(best) = view.best() else { return Ok(()) };
-    valid_in(prepared, NextBlock::above(best.height, schedule)).map_err(|refused| {
-        SendRawTransactionError::Rejected { code: -25, message: refused.to_string() }
+    valid_in(prepared, NextBlock::above(best.height, schedule)).map_err(|refused| match refused {
+        Refused::Expired { .. } => SendRawTransactionError::Expired(refused.to_string()),
+        _ => SendRawTransactionError::Rejected { code: -25, message: refused.to_string() },
     })
 }
 
