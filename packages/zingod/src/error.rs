@@ -34,6 +34,9 @@ pub(crate) enum IndexerError {
     Grpc(#[from] zingod_grpc::GrpcServeError),
     #[error(transparent)]
     Tls(#[from] zingod_grpc::TlsError),
+    #[cfg(feature = "quic")]
+    #[error(transparent)]
+    QuicKey(#[from] zingod_grpc::QuicKeyError),
     #[error("metrics error: {0}")]
     Metrics(String),
     #[error("index snapshot: {0}")]

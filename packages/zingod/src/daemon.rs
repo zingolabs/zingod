@@ -160,6 +160,24 @@ async fn listen<S: ChainDataSource>(
         span.in_scope(|| info!(certificate = %tls.leaf_sha256(), "TLS"));
         server = server.with_tls(tls);
     }
+    #[cfg(feature = "lcp-v2")]
+    if let Some(url) = &config.serve.public_grpc_url {
+        server = server.with_public_url(url.clone());
+    }
+    #[cfg(feature = "quic")]
+    if let Some(quic) = &config.serve.quic {
+        let path = config.serve.state_dir.join("quic/secret_key");
+        let key = zingod_grpc::QuicKey::load_or_create(&path)?;
+        let (listen, public) = (quic.listen_address, quic.public_address.as_deref());
+        span.in_scope(|| info!(%listen, public, endpoint_id = key.public_hex(), "QUIC"));
+        server = server.with_quic(zingod_grpc::QuicListener {
+            listen,
+            key,
+            public_address: quic.public_address.clone(),
+            #[cfg(feature = "iroh")]
+            dht_address: quic.dht_address,
+        });
+    }
     let serving = Serving { routing: server.routing(), admission: server.admission() };
     origin::spawn(origin_gate, &config.serve.state_dir);
     let server = server.bind().await?;
@@ -344,6 +362,14 @@ fn open_indexes<S: ChainDataSource>(
     };
     let compact_block = config.indexes.get(IndexKind::CompactBlock);
     let mut fees = FeeWiring::new(compact_block.map(|compact_block| compact_block.queue_bytes));
+    #[cfg(feature = "lcp-v2")]
+    if let Some(v2) = config.indexes.get(IndexKind::CompactBlockV2) {
+        fees.compact_block_v2(v2.queue_bytes);
+    }
+    #[cfg(feature = "verification")]
+    if let Some(verification) = config.indexes.get(IndexKind::VerificationV2) {
+        fees.verification_v2(verification.queue_bytes, inputs.schedule);
+    }
     for index in config.indexes.iter() {
         indexes.open(index, &mut fees)?;
     }
@@ -383,6 +409,8 @@ fn run_pipeline<S: ChainDataSource>(
         version: env!("CARGO_PKG_VERSION"),
         max_address_rows: config.serve.max_address_rows,
         indexes: opened.iter().map(|index| index.kind).collect(),
+        #[cfg(feature = "lcp-v2")]
+        tip_stream_depth: config.serve.tip_stream_depth,
     });
     if let Some(polling) = inputs.view.peer_mempool(Arc::new(grpc_snapshots.clone())) {
         if config.indexes.get(IndexKind::CompactBlock).is_none() {
@@ -916,9 +944,12 @@ mod tests {
             String::from_utf8(scrape(&rendered, Format::Text, || pipeline.status.emit_gauges()));
         let text = text.expect("text exposition is UTF-8");
 
+        // default config = every `_v2` index off: no writer, no family
+        let kinds = IndexKind::ALL.into_iter().filter(|kind| !kind.name().ends_with("_v2"));
+        let kinds: Vec<IndexKind> = kinds.collect();
         let per_index = |family: &'static str| {
             let name = move |kind: IndexKind| format!("{family}{{index=\"{}\"}}", kind.name());
-            IndexKind::ALL.iter().copied().map(name)
+            kinds.clone().into_iter().map(name)
         };
         let families = [
             "zingod_build_info{",

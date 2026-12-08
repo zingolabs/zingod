@@ -3,6 +3,8 @@ members = [
     "packages/zingod-grpc",
     "packages/zingod-grpc-snapshot",
     "packages/zingod-index-compact-block",
+    "packages/zingod-index-compact-block-v2",
+    "packages/zingod-index-verification-v2",
     "packages/zingod-index-tree-state",
     "packages/zingod-index-transparent-address",
     "packages/zingod-internal-block-hash-to-height",
@@ -13,6 +15,7 @@ members = [
     "packages/zingod-header-chain",
     "packages/zingod-persistence",
     "packages/zingod-primitives",
+    "packages/zingod-consensus",
     "packages/zingod-sync",
     "packages/zingod-source",
     "packages/zingod",
@@ -99,6 +102,8 @@ dirs = "6"
 tempfile = "3.2"
 # Domain vocabulary (heights, hashes, blocks, transactions)
 zingod-primitives = { path = "packages/zingod-primitives", version = "1.2.0" }
+# Consensus commitment math (ZIP 221 history nodes, ZIP 244 block commitments)
+zingod-consensus = { path = "packages/zingod-consensus", version = "1.2.0" }
 zingod-persistence = { path = "packages/zingod-persistence", version = "1.2.0" }
 zingod-sync = { path = "packages/zingod-sync", version = "1.2.0" }
 # Non-finalized state: fetch, folds above the durable root, the finalized stream
@@ -119,6 +124,9 @@ zebra-network = { git = "https://github.com/elicbarbieri/zebra.git", rev = "ebab
 zebra-test = { git = "https://github.com/elicbarbieri/zebra.git", rev = "ebabeee504850bb9dc0b9a76de158dbc68503220", version = "5.0.0" }
 # Height → gRPC-framed compact block, served as contiguous mmap spans
 zingod-index-compact-block = { path = "packages/zingod-index-compact-block", version = "1.2.0" }
+# Height → gRPC-framed light client protocol v2 compact block (feature `lcp-v2`)
+zingod-index-compact-block-v2 = { path = "packages/zingod-index-compact-block-v2", version = "1.2.0" }
+zingod-index-verification-v2 = { path = "packages/zingod-index-verification-v2", version = "1.2.0" }
 # Block hash <-> height: the locator every by-hash request resolves through.
 zingod-internal-block-hash-to-height = { path = "packages/zingod-internal-block-hash-to-height", version = "1.2.0" }
 # Txid -> mined location: where GetTransaction finds a mined transaction's block

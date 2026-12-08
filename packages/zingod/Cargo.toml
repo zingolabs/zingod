@@ -81,3 +81,23 @@ rustix = { version = "1.1", features = ["process"] }
 
 [lints.rust]
 unreachable_pub = "warn"
+
+[features]
+# compact-block-v2 index (light client protocol v2); still off until `index.compact_block_v2`
+lcp-v2 = [
+    "zingod-grpc/lcp-v2",
+    "zingod-nfs/lcp-v2",
+    "zingod-sync/lcp-v2",
+]
+# `lcp-v2` + its verification methods (verification-v2 index, digest hashing while decoding);
+# still off until `index.verification_v2`
+verification = [
+    "lcp-v2",
+    "zingod-grpc/verification",
+    "zingod-nfs/verification",
+    "zingod-sync/verification",
+]
+# light client protocol v2 over QUIC beside gRPC (`[serve.quic]`)
+quic = ["lcp-v2", "zingod-grpc/quic"]
+# `quic` + DHT advertisement of the endpoint (`[serve.quic] dht_address`)
+iroh = ["quic", "zingod-grpc/iroh"]

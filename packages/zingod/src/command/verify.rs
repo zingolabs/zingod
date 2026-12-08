@@ -126,6 +126,10 @@ mod tests {
         let engine = DiskEngine::new(RealFs::shared(), zingod_persistence::LsmConfig::default());
         let batch = NonZeroUsize::new(1 << 20).expect("non-zero");
         let (mut block_sink, mut fees) = (FinalizedStream::new(), FeeWiring::new(Some(batch)));
+        #[cfg(feature = "lcp-v2")]
+        fees.compact_block_v2(batch);
+        #[cfg(feature = "verification")]
+        fees.verification_v2(batch, chain.schedule().upgrades);
         let mut loops = tokio::task::JoinSet::new();
         for kind in IndexKind::ALL {
             let schema = schema(kind, NetworkType::Main);
@@ -144,17 +148,12 @@ mod tests {
 
     /// Config enabling every index at `root/<name>` (utxo_set beside compact_block)
     fn every_index_config(root: &Path) -> PathBuf {
-        let dir = |kind: IndexKind| root.join(kind.name());
-        let toml = format!(
-            "[index.compact_block]\npath = {:?}\n[index.block_hash]\npath = {:?}\n\
-             [index.tree_state]\npath = {:?}\n[index.transparent_address]\npath = {:?}\n\
-             [index.txid_location]\npath = {:?}\n",
-            dir(IndexKind::CompactBlock),
-            dir(IndexKind::BlockHash),
-            dir(IndexKind::TreeState),
-            dir(IndexKind::TransparentAddress),
-            dir(IndexKind::TxidLocation),
-        );
+        let table = |kind: IndexKind| {
+            let (name, dir) = (kind.name(), root.join(kind.name()));
+            format!("[index.{name}]\nenabled = true\npath = {dir:?}\n")
+        };
+        let configured = IndexKind::ALL.into_iter().filter(|kind| *kind != IndexKind::UtxoSet);
+        let toml: String = configured.map(table).collect();
         let path = root.join("zingod.toml");
         std::fs::write(&path, toml).expect("config");
         path
@@ -264,10 +263,14 @@ mod tests {
         let expected = [
             ("block_hash", false),
             ("compact_block", false),
+            #[cfg(feature = "lcp-v2")]
+            ("compact_block_v2", false),
             ("transparent_address", true),
             ("tree_state", true),
             ("txid_location", false),
             ("utxo_set", false),
+            #[cfg(feature = "verification")]
+            ("verification_v2", false),
         ];
         assert_eq!(enabled, expected, "(index, verified): utxo_set off with compact_block");
         assert!(report.clean, "{report:#?}");

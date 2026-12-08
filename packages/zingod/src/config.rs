@@ -251,6 +251,10 @@ struct IndexTables {
     tree_state: IndexTable,
     transparent_address: IndexTable,
     txid_location: IndexTable,
+    #[cfg(feature = "lcp-v2")]
+    compact_block_v2: IndexTable,
+    #[cfg(feature = "verification")]
+    verification_v2: IndexTable,
 }
 
 impl Default for IndexTables {
@@ -262,6 +266,12 @@ impl Default for IndexTables {
             tree_state: table(IndexKind::TreeState),
             transparent_address: table(IndexKind::TransparentAddress),
             txid_location: table(IndexKind::TxidLocation),
+            // draft protocol: opt in
+            #[cfg(feature = "lcp-v2")]
+            compact_block_v2: IndexTable { enabled: false, ..table(IndexKind::CompactBlockV2) },
+            // light client protocol v2's opt-in verification methods
+            #[cfg(feature = "verification")]
+            verification_v2: IndexTable { enabled: false, ..table(IndexKind::VerificationV2) },
         }
     }
 }
@@ -282,11 +292,35 @@ impl IndexTables {
         let tree_state = path(self.tree_state, IndexKind::TreeState)?;
         let transparent_address = path(self.transparent_address, IndexKind::TransparentAddress)?;
         let txid_location = path(self.txid_location, IndexKind::TxidLocation)?;
-        let utxo_set = match &compact_block {
+        let utxo_beside = (IndexKind::CompactBlock, &compact_block);
+        #[cfg(feature = "lcp-v2")]
+        let compact_block_v2 = path(self.compact_block_v2, IndexKind::CompactBlockV2)?;
+        #[cfg(feature = "lcp-v2")]
+        let utxo_beside = match compact_block {
+            Some(_) => utxo_beside,
+            None => (IndexKind::CompactBlockV2, &compact_block_v2),
+        };
+        #[cfg(feature = "lcp-v2")]
+        if compact_block_v2.is_some() && tree_state.is_none() {
+            return Err(IndexerError::Config(
+                "index.compact_block_v2 enabled, index.tree_state off: v2 needs its tree nodes"
+                    .to_string(),
+            ));
+        }
+        #[cfg(feature = "verification")]
+        let verification_v2 = path(self.verification_v2, IndexKind::VerificationV2)?;
+        #[cfg(feature = "verification")]
+        if verification_v2.is_some() && compact_block_v2.is_none() {
+            return Err(IndexerError::Config(
+                "index.verification_v2 enabled, index.compact_block_v2 off: it verifies what v2 serves"
+                    .to_string(),
+            ));
+        }
+        let utxo_set = match utxo_beside.1 {
             Some(beside) if beside.file_name().is_none() => {
                 return Err(IndexerError::Config(format!(
-                    "index.compact_block.path = {}: no final directory name (utxo_set sits \
-                     beside it)",
+                    "index.{}.path = {}: no final directory name (utxo_set sits beside it)",
+                    utxo_beside.0.name(),
                     beside.display()
                 )))
             }
@@ -306,6 +340,10 @@ impl IndexTables {
                     IndexKind::TreeState => &tree_state,
                     IndexKind::TransparentAddress => &transparent_address,
                     IndexKind::TxidLocation => &txid_location,
+                    #[cfg(feature = "lcp-v2")]
+                    IndexKind::CompactBlockV2 => &compact_block_v2,
+                    #[cfg(feature = "verification")]
+                    IndexKind::VerificationV2 => &verification_v2,
                 };
                 path.clone().map(|path| IndexConfig { kind, path, queue_bytes })
             })
@@ -355,6 +393,31 @@ pub(crate) struct ServeTable {
     /// >= load balancer's mark-down time + DNS TTL
     #[serde(rename = "hold_goaway_delay_secs", with = "serde_secs::any")]
     hold_goaway_delay: Duration,
+    /// `https://host[:port]` wallets reach `grpc_listen_address` at (`GetServerInfo.transports`)
+    #[cfg(feature = "lcp-v2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_grpc_url: Option<String>,
+    /// How far below the tip a `StreamTip` may resume from, as time at the target block spacing
+    #[cfg(feature = "lcp-v2")]
+    #[serde(rename = "tip_stream_depth_secs", with = "serde_secs::nonzero")]
+    tip_stream_depth: Duration,
+    #[cfg(feature = "quic")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quic: Option<QuicTable>,
+}
+
+/// `[serve.quic]`: light client protocol v2 over QUIC (UDP), key under `<state_dir>/quic`
+#[cfg(feature = "quic")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuicTable {
+    pub(crate) listen_address: SocketAddr,
+    /// `host:port` listed in `GetServerInfo.transports` (unset = served, not listed)
+    pub(crate) public_address: Option<String>,
+    /// `ip:port` published to the Mainline DHT under the endpoint id (unset = not advertised)
+    #[cfg(feature = "iroh")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dht_address: Option<SocketAddr>,
 }
 
 impl Default for ServeTable {
@@ -366,6 +429,12 @@ impl Default for ServeTable {
             tls: None,
             state_dir: paths::default_state(),
             hold_goaway_delay: Duration::ZERO,
+            #[cfg(feature = "lcp-v2")]
+            public_grpc_url: None,
+            #[cfg(feature = "lcp-v2")]
+            tip_stream_depth: zingod_grpc::DEFAULT_TIP_STREAM_DEPTH,
+            #[cfg(feature = "quic")]
+            quic: None,
         }
     }
 }
@@ -380,9 +449,24 @@ impl ServeTable {
             tls,
             state_dir,
             hold_goaway_delay,
+            #[cfg(feature = "lcp-v2")]
+            public_grpc_url,
+            #[cfg(feature = "lcp-v2")]
+            tip_stream_depth,
+            #[cfg(feature = "quic")]
+            quic,
         } = self;
         let state_dir = resolved_path(state_dir, "serve.state_dir", paths::default_state)?;
         let tls = serve_tls::resolve(tls, grpc_listen_address)?;
+        #[cfg(feature = "lcp-v2")]
+        if tip_stream_depth < zingod_grpc::MIN_TIP_STREAM_DEPTH {
+            return Err(IndexerError::Config(format!(
+                "serve.tip_stream_depth_secs = {}: below {} (100 blocks, the least a light client \
+                 protocol v2 wallet may resume from)",
+                tip_stream_depth.as_secs(),
+                zingod_grpc::MIN_TIP_STREAM_DEPTH.as_secs()
+            )));
+        }
         Ok(ServeConfig {
             grpc_listen_address,
             grpc_web,
@@ -390,6 +474,12 @@ impl ServeTable {
             tls,
             state_dir,
             hold_goaway_delay,
+            #[cfg(feature = "lcp-v2")]
+            public_grpc_url,
+            #[cfg(feature = "lcp-v2")]
+            tip_stream_depth,
+            #[cfg(feature = "quic")]
+            quic,
         })
     }
 }
@@ -403,6 +493,12 @@ pub(crate) struct ServeConfig {
     pub(crate) tls: ServeTls,
     pub(crate) state_dir: PathBuf,
     pub(crate) hold_goaway_delay: Duration,
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) public_grpc_url: Option<String>,
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) tip_stream_depth: Duration,
+    #[cfg(feature = "quic")]
+    pub(crate) quic: Option<QuicTable>,
 }
 
 /// `[sync]`: the one block-fetch pipeline + the budgets every index shares
@@ -859,6 +955,74 @@ enabled = false
         assert_eq!(indexes.get(IndexKind::UtxoSet), None, "utxo_set off with it");
     }
 
+    /// compact_block_v2: off by default; on = its fees' utxo_set on (beside compact_block, or
+    /// beside it with compact_block off); tree_state off = refused (its nodes); verification_v2
+    /// (feature `verification`): off by default, refused without compact_block_v2
+    #[cfg(feature = "lcp-v2")]
+    #[test]
+    fn compact_block_v2_is_opt_in_and_brings_its_inputs() {
+        let resolve = |toml: &str| {
+            let file: DaemonConfigFile = toml::from_str(toml).expect("parses");
+            file.resolve().map(|config| config.indexes).map_err(|error| error.to_string())
+        };
+        let at = |indexes: &EnabledIndexes, kind| indexes.get(kind).map(|index| index.path.clone());
+        let v2 = "[index.compact_block_v2]\nenabled = true\npath = \"/srv/zingod/v2/blocks\"\n";
+
+        let defaults = resolve("").expect("resolves");
+        assert_eq!(at(&defaults, IndexKind::CompactBlockV2), None, "off by default");
+
+        let alone = resolve(&format!("{v2}[index.compact_block]\nenabled = false\n"));
+        let alone = alone.expect("resolves");
+        let enabled = [IndexKind::CompactBlockV2, IndexKind::UtxoSet, IndexKind::CompactBlock];
+        let paths = enabled.map(|kind| at(&alone, kind));
+        let expected =
+            [Some("/srv/zingod/v2/blocks".into()), Some("/srv/zingod/v2/utxo_set".into()), None];
+        assert_eq!(paths, expected, "v2 alone: (v2, utxo_set beside it, compact_block)");
+
+        let refused = resolve(&format!("{v2}[index.tree_state]\nenabled = false\n")).err();
+        let refused = refused.expect("refused");
+        assert!(refused.contains("index.tree_state off: v2 needs its tree nodes"), "{refused}");
+
+        #[cfg(feature = "verification")]
+        {
+            let verification =
+                "[index.verification_v2]\nenabled = true\npath = \"/srv/zingod/v2/proofs\"\n";
+            assert_eq!(at(&alone, IndexKind::VerificationV2), None, "verification off by default");
+            let verified = resolve(&format!("{v2}{verification}")).expect("resolves");
+            let proofs = at(&verified, IndexKind::VerificationV2);
+            assert_eq!(proofs, Some("/srv/zingod/v2/proofs".into()), "verification beside v2");
+            let refused = resolve(verification).err();
+            let refused = refused.expect("refused");
+            assert!(
+                refused.contains("index.compact_block_v2 off: it verifies what v2 serves"),
+                "{refused}"
+            );
+        }
+    }
+
+    /// `[serve] tip_stream_depth_secs`: 4 h unset, as written from 100 blocks' worth up, refused
+    /// below (naming the key)
+    #[cfg(feature = "lcp-v2")]
+    #[test]
+    fn tip_stream_depth_is_four_hours_unset_and_never_under_a_hundred_blocks() {
+        let depth = |toml: &str| {
+            let file: DaemonConfigFile = toml::from_str(toml).expect("parses");
+            let resolved = file.resolve().map(|config| config.serve.tip_stream_depth.as_secs());
+            resolved.map_err(|refused| {
+                refused.to_string().contains("serve.tip_stream_depth_secs = 7499")
+            })
+        };
+        #[rustfmt::skip]
+        let cases = [
+            ("unset",          "",                                      Ok(14_400)),
+            ("as written",     "[serve]\ntip_stream_depth_secs = 7500", Ok(7_500)),
+            ("under 100 blocks", "[serve]\ntip_stream_depth_secs = 7499", Err(true)),
+        ];
+        for (case, toml, expected) in cases {
+            assert_eq!(depth(toml), expected, "{case}: seconds, or refused naming the key");
+        }
+    }
+
     /// Each row = one rule over an otherwise valid default config (`None` = accepted)
     #[test]
     fn resolve_refuses_every_config_no_pipeline_composes_from() {
@@ -1011,6 +1175,11 @@ enabled = false
                 "[serve.tls]",
                 "[serve.tls]\ncert_path = \"/c\"\nkey_path = \"/k\"\nbogus = 1\n".to_owned(),
             ),
+            #[cfg(feature = "quic")]
+            (
+                "[serve.quic]",
+                "[serve.quic]\nlisten_address = \"0.0.0.0:1\"\nbogus = 1\n".to_owned(),
+            ),
             ("[grpc]", "[grpc]\nbogus = 1\n".to_owned()),
             ("[submission]", "[submission]\nbogus = 1\n".to_owned()),
             ("[p2p]", "[p2p]\nbogus = 1\n".to_owned()),
@@ -1056,6 +1225,17 @@ enabled = false
             let path = resolved.indexes.get(kind).map(|index| index.path.clone());
             assert_eq!(path, paths::default_index(kind), "{kind:?}");
         }
+        #[cfg(feature = "quic")]
+        assert_eq!(
+            (&resolved.serve.public_grpc_url, &resolved.serve.quic),
+            (&None, &None),
+            "unset transports = neither"
+        );
+        #[cfg(feature = "quic")]
+        assert!(
+            !body.contains("quic") && !body.contains("public_grpc_url"),
+            "unset transports: never generated"
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("new/zingod.toml");
@@ -1077,18 +1257,30 @@ enabled = false
     }
 
     /// Every table but the indexes and validators (their own tests) → the struct its consumer
-    /// runs: gRPC server, hold, TLS, validator client, LSM engine, submission, peer set
+    /// runs: gRPC server, hold, TLS, transports, validator client, LSM engine, submission, peer set
     ///
     /// - a named key keeps the consumer's own default for every other (`..Default::default()`)
     #[test]
     fn one_toml_reaches_every_consumer_as_written() {
-        let file: DaemonConfigFile = toml::from_str(
+        let transports: &[&str] = &[
+            #[cfg(feature = "lcp-v2")]
+            r#"public_grpc_url = "https://zec.example""#,
+            #[cfg(feature = "quic")]
+            r#"quic.listen_address = "0.0.0.0:8137""#,
+            #[cfg(feature = "quic")]
+            r#"quic.public_address = "zec.example:8137""#,
+            #[cfg(feature = "iroh")]
+            r#"quic.dht_address = "203.0.113.5:8137""#,
+        ];
+        let transports = transports.join("\n");
+        let file: DaemonConfigFile = toml::from_str(&format!(
             r#"
 network = "testnet"
 validator_client = "grpc"
 
 [serve]
 hold_goaway_delay_secs = 155
+{transports}
 
 [serve.tls]
 cert_path = "/c.pem"
@@ -1118,8 +1310,8 @@ enabled = true
 peer_target = 12
 initial_peers = ["203.0.113.7:18233"]
 cache_dir = "/var/cache/zingod/peers"
-"#,
-        )
+"#
+        ))
         .expect("parses");
         let config = file.resolve().expect("resolves");
         let secs = Duration::from_secs;
@@ -1141,6 +1333,21 @@ cache_dir = "/var/cache/zingod/peers"
         assert_eq!(config.serve.hold_goaway_delay, secs(155), "[serve] hold delay");
         let tls = TlsFiles { cert_path: "/c.pem".into(), key_path: "/k.pem".into() };
         assert_eq!(config.serve.tls, ServeTls::Files(tls), "[serve.tls] PEM pair");
+        #[cfg(feature = "lcp-v2")]
+        assert_eq!(
+            config.serve.public_grpc_url.as_deref(),
+            Some("https://zec.example"),
+            "gRPC URL"
+        );
+        #[cfg(feature = "quic")]
+        let quic = QuicTable {
+            listen_address: "0.0.0.0:8137".parse().expect("address"),
+            public_address: Some("zec.example:8137".to_owned()),
+            #[cfg(feature = "iroh")]
+            dht_address: Some("203.0.113.5:8137".parse().expect("address")),
+        };
+        #[cfg(feature = "quic")]
+        assert_eq!(config.serve.quic, Some(quic), "[serve.quic]");
         assert_eq!(config.validator_client, ValidatorClient::Grpc, "validator_client");
         let lsm = LsmConfig {
             fanout: Fanout::new(4).expect(">= 2"),
