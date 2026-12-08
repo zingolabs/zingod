@@ -106,6 +106,19 @@ hold_goaway_delay_secs = 0
 #   client that pins it connects)
 # tls = { cert_path = "/etc/zingod/fullchain.pem", key_path = "/etc/zingod/key.pem" }
 
+# Light client protocol v2 (feature `lcp-v2`): listed in GetServerInfo.transports
+# public_grpc_url = "https://zec.example.com"
+# StreamTip: how far below the tip a wallet may resume from, as time at the target block spacing
+# (4 h = 192 blocks, each held once in memory with the mempool of that stretch; least 7500 = 100
+# blocks). A wallet further behind is refused OUT_OF_RANGE and catches up by range first
+# tip_stream_depth_secs = 14400
+# v2 over QUIC (feature `quic`): UDP, raw-public-key TLS with an ed25519 key generated under
+# <state_dir>/quic at first boot (endpoint id logged), ALPN h3
+# quic = { listen_address = "0.0.0.0:8137", public_address = "zec.example.com:8137" }
+# feature `iroh`: the same endpoint, also findable by its endpoint id alone: `dht_address`
+# (ip:port, nothing else) is published to the BitTorrent Mainline DHT, signed by the key
+# quic = { listen_address = "0.0.0.0:8137", dht_address = "203.0.113.5:8137" }
+
 # Serving caps (defaults shown); every cap refuses rather than queues. Total connections and work
 # are sized from the host (open-file limit, memory) and zingod's own speed, never set here
 # - https://zingolabs.github.io/zingod/operators/dos-protection.html
