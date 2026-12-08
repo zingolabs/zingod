@@ -18,7 +18,7 @@ already stores are asked of it ([architecture §1](../../book/src/contributors/a
 | `GetTaddressBalance`, `GetTaddressBalanceStream`        | transparent-address index                                                                                                                      |
 | `GetTaddressTransactions`                               | transparent-address index for the `{height, txid}` set, the bytes as `GetTransaction`'s                                                        |
 | `GetTransaction`                                        | validator; none answering: the served mempool's bytes, else the block the txid-location index names, from p2p peers, checked and the transaction cut out |
-| `GetStandardFee`                                        | computed (no validator call): `zingod_primitives::protocol::standard_fee` (zebrad's rule), estimator version 0                                |
+| `GetStandardFee`                                        | computed (no validator call): `zingod_primitives::protocol::standard_fee` for the block after the verified best: ZIP 317's `marginal_fee`, 5,000 below `FEE_REDUCTION_HEIGHT` (mainnet 3,590,000, testnet 4,465,026) and 1,000 from it; regtest 1,000 at every height. Estimator version 0 |
 | `SendTransaction`                                       | chain view [submission](../../book/src/contributors/architecture.md#6-submission): a trusted `checkadmission` answers, then relayed through the peers           |
 | `GetMempoolTx`, `GetMempoolStream`                      | chain view [mempool](../../book/src/contributors/architecture.md#5-the-mempool-view): listed by a trusted validator, admitted by a peer quorum, or our own accepted send |
 | `GetLightdInfo`                                         | the served `GrpcSnapshot`: its tip, the verified best, the upgrade schedule (no validator call)                                                |
@@ -36,6 +36,118 @@ already stores are asked of it ([architecture §1](../../book/src/contributors/a
   rejections; its other `-1`s (queue full, mempool disabled) do not.
 - Why the deprecated rows exist:
   [client-requirements.md](../../book/src/contributors/client-requirements.md#two-deprecated-methods-served-until-pepper-sync-moves-off-them).
+
+### Light client protocol v2 (feature `lcp-v2`)
+
+Off by default. With it on, the same `Dispatch` also serves `/zcash.lightclient.v2.IndexService/`.
+Each method is a `Method::V2*` variant, and its metric label is `v2.<method>`, so v1 and v2
+never share a label. A v1 path never reaches a v2 method, and a v2 path never reaches a v1 one.
+Every v2 status is a code alone, with no message (draft ZIP "Errors").
+
+| v2 method | Answered from |
+|---|---|
+| `GetServerInfo` | compact-block-v2: genesis and tip hashes off its records; the upgrade schedule; `transports` = `with_public_url`'s gRPC URL and the QUIC endpoint's `public_address` + endpoint id, each only when set |
+| `GetCompactBlockRange` | compact-block-v2's stored records, each wrapped as `GetCompactBlockRangeResponse.block` by a prefix (no decode). Blocks are named by height alone (`start_height`, `end_height`); ranges run either direction; `start_height` past the top = `OUT_OF_RANGE`, `end_height` past it = the blocks to the top, then `OUT_OF_RANGE` |
+| `GetBlock` | A trusted validator's (else a peer's) consensus bytes of the block held at the height, decoded and checked (hash, merkle root; a mismatch reports the member, `UNAVAILABLE`), as a full `Block` over the stored record (`encode_block`). The request names a height; past the top = `OUT_OF_RANGE` |
+| `StreamTip` | A subscription (no work slot, like `GetMempoolStream`), served from one log shared by every stream (`tip_log.rs`): each event is framed once and a stream is a cursor into it. A feeder task, started by the first `StreamTip`, follows each publish (`GrpcSnapshots::published`): a `rollback` to the last held block still served, each new served `block` (one validator fetch and one encode, whatever the number of streams), `mempool_add` per servable transaction not yet announced (never one in a held block) and, only while served = best, `mempool_remove` per announced one gone; after 30 s with no event, `tip` (the top held block). The log holds the served blocks of the last `RouteDeps.tip_stream_depth` (time at the target block spacing; zingod's `[serve] tip_stream_depth_secs`, 4 h by default, at least 100 blocks). `from` is the one request that names a block by hash: it must carry a 32-byte hash (`INVALID_ARGUMENT` otherwise), be within the log (above the top or below its reach = `OUT_OF_RANGE`), and be the served block at its height (`NOT_FOUND`: off the best chain). A stream opens with the served blocks after `from` (the current chain, no rollback replayed), then the mempool as announced, then the log as it grows; the first stream waits for the log's first fill. A stream that falls out of reach, or is open across a reorg past it, ends `OUT_OF_RANGE`; a validator outage delays blocks without ending streams |
+| `GetStandardFee` | `marginal_fee_zat` = ZIP 317's marginal fee (per logical action) for the block after the verified best, `estimator_version` 0. v1 answers the same rule at the same height |
+| `SendTransaction` | v1's path (validate, then broadcast through the chain view). The verdict's `RejectionCause` (`zingod-source`) gives the answer: `ACCEPTED`; `ALREADY_KNOWN` (held or mined); otherwise `REJECTED` with `reject_reason` (left at its default, which a client ignores, for the other two results). `EXPIRED` is judged here against the verified best before any validator is asked. A refusal by a trusted validator's `checkadmission` (or, without it, its `sendrawtransaction`) is then named in this order: `ALREADY_KNOWN`, `EXPIRED` and `DOUBLE_SPEND` are read off the validator's code and reason text (zebrad and zcashd send no typed cause; a reworded reason falls through to the next step); `FEE_TOO_LOW` is computed here for any refusal left, never read off text: the transaction's fee (its prevouts' values from the served UTXO set or a held mempool transaction, minus its outputs, plus the pools' value balances) is below ZIP 317's conventional fee for the block after the verified best (`marginal_fee` x max(2, logical actions)). A transaction whose fee cannot be computed here (a prevout unknown or spent, utxo-set off) is not called `FEE_TOO_LOW`. Zingod never refuses a transaction for its fee itself: one a validator accepts is `ACCEPTED`. Anything else, unparseable bytes included, is `INVALID`. Unreachable = `UNAVAILABLE` |
+| `GetSubtreeRoots` | tree-state's level-16 roots completed at or below the v2 top, framed once per NFS publish per pool (`index`, `root`, completing block hash in internal order and height); `start_index` / `max_entries` take one slice. No pool set = Sapling (the enum's zero); a value outside the three = `INVALID_ARGUMENT` |
+| `GetBlockAuth`, `GetBlockRangeAuth` | verification-v2's stored `BlockAuth` records, each wrapped as its response's `block_auth` by a prefix (no decode). Heights and codes as `GetBlock` / `GetCompactBlockRange`, against the verification index's own top |
+| `GetFilterHeaders` | verification-v2's stored `header_h`, from `start_height` to `end_height`, both included, descending when `start_height` is the greater. `start_height` past the top = `OUT_OF_RANGE`; `end_height` past it = the headers to the top, then `OUT_OF_RANGE` |
+| `GetHistoryProof` | verification-v2's stored ZIP 221 nodes: the tree the block at `tip_height` commits to (the blocks of block `tip_height - 1`'s upgrade, through it), its peaks leftmost first, then per leaf (each of `leaf_heights`, then the leaf whose work range holds each of `work_points`, a 32-byte little-endian `nSubTreeTotalWork` offset) its header, node and, from NU5, its `auth_data_root`; `nodes` carries every sibling on those leaves' paths once, by level then left to right, all in zcash_history's node encoding. `auth_data_root` and a 32-zero-byte `block_commitments_terminator` from NU5. A tip or leaf past the top = `OUT_OF_RANGE`; a tip committing to no tree, a served leaf outside the tree, a work point that is not 32 bytes or at or past the tree's total work = `INVALID_ARGUMENT`; more than 1024 leaves and work points together = `RESOURCE_EXHAUSTED` |
+
+The four verification methods need the `verification` feature (off by default; it brings
+`lcp-v2`) and are served exactly when `RouteDeps.indexes` holds `IndexKind::VerificationV2`. The
+same switch puts `CAPABILITY_VERIFICATION` in `GetServerInfo.capabilities`; without the feature
+or without the index each of the four answers `UNIMPLEMENTED`. `CAPABILITY_LIGHT_CLIENT` is
+always listed.
+
+#### Over QUIC (feature `quic`)
+
+`GrpcService::with_quic` binds an iroh endpoint (`transport/quic.rs`) beside the TCP listener:
+raw-public-key TLS 1.3 with the `QuicKey` (ed25519, `<state_dir>/quic/secret_key`), ALPN
+`h3` on every network, relays and address lookup off, aws-lc-rs. The ALPN is readable in the
+QUIC Initial packet, so it names nothing Zcash-specific: a client tells the network apart by
+`GetServerInfoResponse.genesis_hash`, and a client of another network completes the handshake.
+One bidirectional stream = one call in the draft ZIP's call framing:
+
+```text
+frame:  flag (u8) │ length (u32 BE) │ body
+client: 0x00 method path │ 0x00 request │ (0x40 keepalive)* │ (0x20 cancel)?
+server: (0x00 response │ 0x40 keepalive)* │ 0x80 status (length 1: the gRPC code) │ FIN
+```
+
+A stream carries only frames. The client's first message frame is the method's gRPC path, its
+second the request. Up to the request frame the server reads frames by the rules listed below
+(`framing::frame`): keepalive and unknown frames are skipped wherever they come, before the path
+frame or between it and the request; a cancel frame, a close or a reset ends the stream with
+nothing written; a misused frame is answered as after the request. In addition:
+
+- a path frame longer than `PATH_LIMIT` (256 bytes; the longest v2 path is 56), or a path that
+  is not UTF-8 or names no v2 method here, is answered `UNIMPLEMENTED` at once. The body of an
+  over-long path frame is not read.
+- `CALL_OPEN_TIMEOUT` (10 s) bounds the stream's opening to the end of the path frame, and
+  again the path frame to the request's frame header. Skipped frames do not extend either. On
+  expiry the stream is closed with nothing written.
+
+While a call is open the server writes a keepalive frame (flag `0x40`, length 0) whenever
+`KEEPALIVE_INTERVAL` (30 s) passes without it writing a frame, from the request's frame header
+on: while the handler is queued or working, and between a stream's responses. A keepalive is
+only written between whole frames, and none is written while a response write is blocked on a
+client that is not reading.
+
+While a call is open the server also keeps reading the client's side (`framing::client_side`),
+five bytes at a time, holding no slot:
+
+- a keepalive frame (flag `0x40`, length 0) counts as heard, as does any other whole frame.
+  With no whole client frame for `CLIENT_SILENCE_LIMIT` (90 s; the client's interval is 30 s)
+  the call is ended with `RESOURCE_EXHAUSTED`. This timer does not depend on writes failing or
+  blocking, so it also ends a call over a transport whose writes always succeed (Nym).
+- a cancel frame (flag `0x20`), or the client closing or resetting its stream, cancels the call
+  at once; nothing more is written, no status frame included. The cancel flag alone cancels:
+  its length is not checked and a body is not read.
+- a frame with a flag this version does not know is skipped: its declared body is read and
+  dropped, and it counts as heard. One such frame may carry at most 64 KiB
+  (`SKIPPED_FRAME_LIMIT`); a longer one ends the call with `RESOURCE_EXHAUSTED`.
+- a frame this version defines, misused, ends the call with `INVALID_ARGUMENT`: a third
+  message frame (flag `0x00`), a keepalive with a body, or the status flag `0x80` (the
+  server's own frame).
+- a client that closes its side right after its request therefore cancels its own call: it
+  must keep its side open until the status frame.
+
+Each of these drops the handler and its response body, which is what releases the work slot and
+the stall ticket and records the stream as `CANCELLED` (the same path as an h2 client that goes
+away mid-stream). The reason is logged at debug (`cancelled`, `client_silent`,
+`protocol_violation`, `client_frame_too_large`). If the call is ended while a frame is half
+written (only possible when the client is not reading), no status frame follows: the stream is
+just closed.
+A request message cut short by the client's close is answered by the handler,
+`INVALID_ARGUMENT`; a close anywhere before the request's body is a cancel.
+
+The framing itself is `transport/framing.rs` (`framing::call`): generic over any `AsyncRead` /
+`AsyncWrite` pair. The method is named by its gRPC path (`/zcash.lightclient.v2.IndexService/GetBlock`)
+in the call's first message frame, and resolved by the gRPC router's own lookup (`Method::of`); only v2
+methods are reachable this way. The second message frame is the request body of an ordinary
+`http::Request` for that method, so each call runs the same guard and dispatch as h2 (body cap and deadline, admission
+slot, client share, stall ticket, metrics as `protocol="quic"`). Per connection, the same as h2:
+
+- unvalidated source address = QUIC Retry first (per-client caps count addresses that answered)
+- total and per-client connection caps, the guard's stall watch, `max_connection_age` / `_idle`
+  and the operator hold; retired = no new streams, `max_connection_age_grace` for the rest
+- 100 concurrent streams, no unidirectional ones; keepalive 30 s, idle timeout 50 s (h2's ping
+  cadence + pong deadline). These act on the connection; the 90 s client-silence limit acts on
+  each call. A silent call on a healthy connection is still ended at 90 s, and a call with
+  keepalives counts as an open stream, so `max_connection_idle` never fires under it. Connection
+  age retirement and the stall watch still apply to it, as to an h2 stream
+- a call ends once its bytes are acknowledged (a connection close drops unacknowledged data)
+
+A path that names no v2 method here (an unknown name, a v1 method, another major version's
+package, an empty path, bytes that are not UTF-8) = `UNIMPLEMENTED`, answered as soon as the path
+is read. The whole path must arrive within 10 s of the stream opening; a stream that closes or
+stalls inside it gets nothing. A known method whose request frame is cut short =
+`INVALID_ARGUMENT`. Headers (`grpc-timeout`, retry pushback)
+have no QUIC form: a call's deadline is the client's.
 
 ## RouteDeps
 

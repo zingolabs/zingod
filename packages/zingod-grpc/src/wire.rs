@@ -117,6 +117,8 @@ where
 
     let limit = match method {
         Some(Method::SendTransaction) => request_limit::TRANSACTION,
+        #[cfg(feature = "lcp-v2")]
+        Some(Method::V2SendTransaction) => request_limit::TRANSACTION,
         _ => request_limit::MESSAGE,
     };
     let body = body.map_err(|error| Status::internal(format!("reading request body: {error}")));

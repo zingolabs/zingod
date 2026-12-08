@@ -58,6 +58,8 @@ impl<Inner> Guard<Inner> {
 pub(crate) enum Protocol {
     Grpc,
     GrpcWeb,
+    #[cfg(feature = "quic")]
+    Quic,
 }
 
 impl Protocol {
@@ -65,6 +67,8 @@ impl Protocol {
         match self {
             Self::Grpc => "grpc",
             Self::GrpcWeb => "grpc_web",
+            #[cfg(feature = "quic")]
+            Self::Quic => "quic",
         }
     }
 
@@ -86,7 +90,7 @@ fn origin_host(headers: &HeaderMap) -> Option<String> {
 }
 
 /// `grpc-status`, plus its decoded `grpc-message` when it is not `Ok` (never read on success)
-fn status_of(headers: &HeaderMap) -> Option<(Code, Option<String>)> {
+pub(crate) fn status_of(headers: &HeaderMap) -> Option<(Code, Option<String>)> {
     let code = Code::from_i32(headers.get("grpc-status")?.to_str().ok()?.parse().ok()?);
     let message = (code != Code::Ok)
         .then(|| Status::from_header_map(headers).map(|status| status.message().to_owned()))

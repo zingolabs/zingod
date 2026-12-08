@@ -31,6 +31,8 @@ use crate::wire::{self, streamed_response, unary_response};
 pub(crate) struct Memos<V> {
     tree_states: Memo<V, BlockHeight, Result<Bytes, Status>>,
     subtree_roots: Memo<V, ShieldedPool, Arc<FramedRoots>>,
+    #[cfg(feature = "lcp-v2")]
+    v2_subtree_roots: Memo<V, ShieldedPool, Arc<FramedRoots>>,
 }
 
 /// One answer kind, keyed by `K`, per NFS publish
@@ -38,7 +40,12 @@ type Memo<V, K, T> = PerView<NfsPublication<V>, K, T>;
 
 impl<V> Default for Memos<V> {
     fn default() -> Self {
-        Self { tree_states: PerView::default(), subtree_roots: PerView::default() }
+        Self {
+            tree_states: PerView::default(),
+            subtree_roots: PerView::default(),
+            #[cfg(feature = "lcp-v2")]
+            v2_subtree_roots: PerView::default(),
+        }
     }
 }
 
@@ -105,6 +112,24 @@ impl<V: PinnedView> TreeStateReads<V> {
         self.memoized(|memos| &memos.subtree_roots, pool, frame).await
     }
 
+    /// Every root of `pool` completed at or below the v2 index's top, each `message(index, root)`,
+    /// framed once per NFS publish
+    #[cfg(feature = "lcp-v2")]
+    pub(super) async fn memoized_v2_subtree_roots(
+        &self,
+        pool: ShieldedPool,
+        message: fn(u32, &SubtreeRoot) -> Bytes,
+    ) -> Result<Arc<FramedRoots>, Status> {
+        let through = self.served().answers_through(IndexKind::CompactBlockV2);
+        let frame = move |reader: &TreeStateReader<OverlayView<V>>| {
+            let mut roots = reader.subtree_roots(pool);
+            roots.retain(|root| root.completing.height <= through);
+            let framed = (0..).zip(&roots).map(|(index, root)| message(index, root));
+            Arc::new(FramedRoots::framed(framed))
+        };
+        self.memoized(|memos| &memos.v2_subtree_roots, pool, frame).await
+    }
+
     /// `compute` on first ask per NFS publish, on a read thread (single flight: the herd awaits it,
     /// holding no thread), then the cached answer inline
     async fn memoized<K, T>(
@@ -155,17 +180,21 @@ fn held_tree_state<V: PinnedView>(
 /// One pool's completed roots, framed back to back
 ///
 /// - `ends[i]` = offset just past root `i` (a request = one slice, one DATA chunk)
-struct FramedRoots {
+pub(super) struct FramedRoots {
     framed: Bytes,
     ends: Vec<usize>,
 }
 
 impl FramedRoots {
     fn of(roots: &[SubtreeRoot]) -> Self {
+        Self::framed(roots.iter().map(subtree_root_message))
+    }
+
+    pub(super) fn framed(messages: impl Iterator<Item = Bytes>) -> Self {
         let mut framed = Vec::new();
-        let mut ends = Vec::with_capacity(roots.len());
-        for one in roots {
-            framed.extend_from_slice(&subtree_root_message(one));
+        let mut ends = Vec::with_capacity(messages.size_hint().0);
+        for message in messages {
+            framed.extend_from_slice(&message);
             ends.push(framed.len());
         }
         Self { framed: Bytes::from(framed), ends }
@@ -175,7 +204,7 @@ impl FramedRoots {
     ///
     /// - `max == 0` = to the last root
     /// - `start ≥ count` = none, any `u32` (pepper-sync resumes until an empty answer)
-    fn slice(&self, start: u32, max: u32) -> Bytes {
+    pub(super) fn slice(&self, start: u32, max: u32) -> Bytes {
         let count = self.ends.len();
         let wide = |value: u32| usize::try_from(value).expect("u32 fits usize");
         let start = wide(start).min(count);

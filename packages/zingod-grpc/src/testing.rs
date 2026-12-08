@@ -77,6 +77,75 @@ pub(super) fn fixed_snapshots(
     GrpcSnapshots::fixed(Some(Arc::new(indexed_at(chain, tip, views))), Arc::new(view))
 }
 
+/// compact-block-v2 + its inputs (utxo-set's fees, tree-state's nodes) folded through genesis
+/// ..= `tip` on the chain's network + schedule, committed
+///
+/// - feature `verification`: + verification-v2 (tree-state's nodes + roots, read back)
+#[cfg(feature = "lcp-v2")]
+pub(super) fn indexed_v2(chain: &MockChain, tip: BlockRef) -> Vec<(IndexKind, DiskView)> {
+    use zingod_index_tree_state::TreeStateReader;
+    let schedule = chain.schedule();
+    let engine = DiskEngine::new(
+        zingod_persistence::fs::SimFs::new(),
+        zingod_persistence::LsmConfig::default(),
+    );
+    let kinds = [IndexKind::UtxoSet, IndexKind::TreeState, IndexKind::CompactBlockV2];
+    let open = |kind: IndexKind| {
+        let schema = zingod_nfs::schema(kind, schedule.network);
+        engine.open(std::path::Path::new(kind.name()), &schema, NonZeroUsize::MAX).expect("open")
+    };
+    let [mut utxo_set, mut tree_state, mut v2] = kinds.map(open);
+    for block in chain.blocks(tip) {
+        for (kind, store) in [(kinds[0], &mut utxo_set), (kinds[1], &mut tree_state)] {
+            let mut out = store.changes(block.block_ref());
+            zingod_nfs::fold(kind, store.applied(), &block, None, &mut out).expect("canonical");
+            store.apply(out);
+        }
+        let nodes = TreeStateReader::new(tree_state.applied()).block_tree_nodes(&block);
+        let fees = chain.fees(block.header().hash);
+        let mut out = v2.changes(block.block_ref());
+        zingod_nfs::fold_compact_block_v2(v2.applied(), &block, &fees, &nodes, &mut out);
+        v2.apply(out);
+    }
+    let mut stores = Vec::from([(kinds[0], utxo_set), (kinds[1], tree_state), (kinds[2], v2)]);
+    #[cfg(feature = "verification")]
+    {
+        let tree_state = TreeStateReader::new(stores[1].1.applied());
+        let mut verification = open(IndexKind::VerificationV2);
+        for block in chain.blocks(tip) {
+            let mut nodes = tree_state.block_tree_nodes(&block);
+            nodes.roots = Some(tree_state.tree_roots(nodes.height, None).1);
+            let mut out = verification.changes(block.block_ref());
+            let parent = verification.applied();
+            zingod_nfs::fold_verification_v2(parent, &schedule.upgrades, &block, &nodes, &mut out)
+                .expect("a header committing as consensus has it");
+            verification.apply(out);
+        }
+        stores.push((IndexKind::VerificationV2, verification));
+    }
+    stores.iter_mut().for_each(|(_, store)| store.commit().expect("SimFs commit"));
+    stores.into_iter().map(|(kind, store)| (kind, store.durable())).collect()
+}
+
+/// Fixed `GrpcSnapshot` serving `top`: `views` durable through `root`, `root + 1 ..= top` folded
+/// into the NFS layers above them (a range read crosses the seam)
+#[cfg(feature = "lcp-v2")]
+pub(super) fn seamed_snapshots(
+    chain: &MockChain,
+    root: BlockRef,
+    top: BlockRef,
+    views: Vec<(IndexKind, DiskView)>,
+) -> GrpcSnapshots<DiskView> {
+    let headers = Arc::new(HeaderChainSnapshot::of(chain, top));
+    let blocks = chain.blocks(top);
+    let above = &blocks[usize::try_from(u32::from(root.height)).expect("u32 fits usize") + 1..];
+    let params = ChainParams::of(chain);
+    let indexed = NfsPublication::fixed_folded(Arc::clone(&headers), root, above, params, views);
+    let held_by = TrustedValidatorSet::default();
+    let view = ChainViewSnapshot::fixed(Some(headers), held_by, &[VALIDATOR], &[]);
+    GrpcSnapshots::fixed(Some(Arc::new(indexed)), Arc::new(view))
+}
+
 /// `RouteDeps` over `node` on `network`, `indexes` enabled (the balancer's driver + the view's poll
 /// merge back, unspawned)
 ///
@@ -106,6 +175,8 @@ pub(super) fn routes_over(
         version: "1.0.0-test",
         max_address_rows: zingod_index_transparent_address::DEFAULT_MAX_ADDRESS_ROWS,
         indexes: indexes.to_vec(),
+        #[cfg(feature = "lcp-v2")]
+        tip_stream_depth: crate::DEFAULT_TIP_STREAM_DEPTH,
     };
     (routes, driver, merge)
 }

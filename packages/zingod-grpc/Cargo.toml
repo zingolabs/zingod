@@ -65,6 +65,14 @@ netlink-sys = "0.9"
 netlink-packet-core = "0.9"
 tokio-metrics = { version = "0.5.2", default-features = false }
 hyper.workspace = true
+zingod-index-compact-block-v2 = { workspace = true, optional = true }
+zingod-index-verification-v2 = { workspace = true, optional = true }
+# QUIC listener: raw-public-key QUIC (draft ZIP "Transports"), relays + discovery off
+iroh = { version = "1.5", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
+# iroh-relay turns on reqwest `rustls-no-provider` (process-wide): `rustls` = + aws-lc-rs fallback
+# (else every reqwest client in the binary panics "No provider set")
+reqwest = { workspace = true, features = ["rustls"], optional = true }
+iroh-mainline-address-lookup = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -76,7 +84,36 @@ zingod-header-chain = { workspace = true, features = ["testing"] }
 zingod-nfs = { workspace = true, features = ["testing"] }
 zingod-grpc-snapshot = { workspace = true, features = ["testing"] }
 h2 = "0.4"
+# feature `verification`'s tests: a client's own recomputation
+blake2b_simd = "1"
+zcash_history = "0.6"
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 
 [lints.rust]
 unreachable_pub = "warn"
+
+[features]
+# `zcash.lightclient.v2.IndexService` routes off the compact-block-v2 index
+lcp-v2 = [
+    "dep:zingod-index-compact-block-v2",
+    "zingod-grpc-snapshot/lcp-v2",
+    "zingod-index-compact-block-v2/lcp-v2",
+    "zingod-nfs/lcp-v2",
+    "zingod-proto/lightclient-v2",
+    "zingod-source/lcp-v2",
+    "zingod-sync/lcp-v2",
+    "zingod-traffic/lcp-v2",
+]
+# the four verification methods + `CAPABILITY_VERIFICATION`, off the verification-v2 index
+verification = [
+    "lcp-v2",
+    "dep:zingod-index-verification-v2",
+    "zingod-index-verification-v2/verification",
+    "zingod-nfs/verification",
+    "zingod-source/verification",
+    "zingod-sync/verification",
+]
+# v2 over QUIC (ALPN `h3` on every network), in the draft ZIP's call framing
+quic = ["lcp-v2", "dep:iroh", "dep:reqwest"]
+# `quic` + the endpoint's address published to the Mainline DHT under its endpoint id
+iroh = ["quic", "dep:iroh-mainline-address-lookup"]

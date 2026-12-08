@@ -80,7 +80,7 @@ fn reply(method: Option<Method>) -> Reply {
 pub const METRICS: &[Metric] = &[
     Metric::counter(
         REQUESTS_TOTAL,
-        "Finished requests, by method, gRPC status code and protocol (grpc, grpc_web)",
+        "Finished requests, by method, gRPC status code and protocol (grpc, grpc_web, quic)",
     ),
     Metric::histogram(
         DURATION_SECONDS,

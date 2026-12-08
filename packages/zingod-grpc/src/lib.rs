@@ -29,6 +29,8 @@ mod summary;
 mod tcp_info;
 #[cfg(test)]
 mod testing;
+#[cfg(feature = "lcp-v2")]
+mod tip_log;
 mod tls;
 mod transport;
 mod wire;
@@ -41,9 +43,13 @@ pub use limits::{GrpcLimits, HostCapacity, WorkShare};
 pub use origin::{OriginGate, OriginVerdict};
 pub use proxy_protocol::TrustedProxies;
 
+#[cfg(feature = "lcp-v2")]
+pub use routes::tip_stream::{DEFAULT_TIP_STREAM_DEPTH, MIN_TIP_STREAM_DEPTH};
 pub use service::{RouteDeps, Routing};
 pub use tls::{Tls, TlsError, TlsFiles};
 pub use transport::{BoundGrpcService, GrpcServeError, GrpcService};
+#[cfg(feature = "quic")]
+pub use transport::{QuicKey, QuicKeyError, QuicListener};
 
 /// RPCs unserved without `kind` (`Method` order; none = an index no RPC reads directly)
 pub fn rpcs_gated_by(kind: zingod_sync::IndexKind) -> impl Iterator<Item = &'static str> {

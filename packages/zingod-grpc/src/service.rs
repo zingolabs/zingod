@@ -28,13 +28,33 @@ use zingod_traffic::TrafficBalancer;
 
 use crate::deadline;
 use crate::read_pool::ReadPool;
+#[cfg(feature = "verification")]
+use crate::routes::verification;
 use crate::routes::{
     blocks, deprecated_nullifiers, info, mempool, transactions, transparent_address, tree_state,
 };
+#[cfg(feature = "lcp-v2")]
+use crate::routes::{tip_stream, v2};
 use crate::wire;
 
 /// Every method's path prefix (`/{service}/{method}`)
 const SERVICE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
+
+/// Light client protocol v2's path prefix: its methods = `v2.{method}` variants
+#[cfg(feature = "lcp-v2")]
+const V2_SERVICE: &str = "/zcash.lightclient.v2.IndexService/";
+
+/// Variant name prefix of every [`V2_SERVICE`] method (= its `method` metric label's)
+#[cfg(feature = "lcp-v2")]
+const V2: &str = "v2.";
+
+/// Index the four verification methods read
+#[cfg(feature = "verification")]
+const VERIFICATION: Option<IndexKind> = Some(IndexKind::VerificationV2);
+
+/// Feature `verification` off: no index to wait on, `Wired::handle` refuses the four
+#[cfg(all(feature = "lcp-v2", not(feature = "verification")))]
+const VERIFICATION: Option<IndexKind> = None;
 
 /// One served method (variant name = wire name = `method` metric label)
 ///
@@ -62,6 +82,39 @@ pub(crate) enum Method {
     GetTransaction,
     GetLightdInfo,
     GetStandardFee,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetCompactBlockRange")]
+    V2GetCompactBlockRange,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetBlock")]
+    V2GetBlock,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.StreamTip")]
+    V2StreamTip,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.SendTransaction")]
+    V2SendTransaction,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetServerInfo")]
+    V2GetServerInfo,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetStandardFee")]
+    V2GetStandardFee,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetSubtreeRoots")]
+    V2GetSubtreeRoots,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetBlockAuth")]
+    V2GetBlockAuth,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetBlockRangeAuth")]
+    V2GetBlockRangeAuth,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetHistoryProof")]
+    V2GetHistoryProof,
+    #[cfg(feature = "lcp-v2")]
+    #[strum(serialize = "v2.GetFilterHeaders")]
+    V2GetFilterHeaders,
 }
 
 /// One method's policy: reply shape (its latency metric), the index whose view its handler reads
@@ -113,8 +166,34 @@ impl Method {
             GetTransaction => (One, None),
             GetLightdInfo => (One, None),
             GetStandardFee => (One, None),
+            // genesis hash + tip off its records
+            #[cfg(feature = "lcp-v2")]
+            V2GetServerInfo => (One, Some(IndexKind::CompactBlockV2)),
+            #[cfg(feature = "lcp-v2")]
+            V2GetCompactBlockRange => (Stream, Some(IndexKind::CompactBlockV2)),
+            // record (tree data, fees) + a validator's bytes
+            #[cfg(feature = "lcp-v2")]
+            V2GetBlock => (One, Some(IndexKind::CompactBlockV2)),
+            #[cfg(feature = "lcp-v2")]
+            V2StreamTip => (Stream, Some(IndexKind::CompactBlockV2)),
+            #[cfg(feature = "lcp-v2")]
+            V2SendTransaction | V2GetStandardFee => (One, None),
+            // tree-state's roots through the v2 index's top (tree_state on wherever v2 is)
+            #[cfg(feature = "lcp-v2")]
+            V2GetSubtreeRoots => (Stream, Some(IndexKind::CompactBlockV2)),
+            // verification (opt-in): its feature or its index off = `UNIMPLEMENTED` each
+            #[cfg(feature = "lcp-v2")]
+            V2GetBlockAuth | V2GetHistoryProof => (One, VERIFICATION),
+            #[cfg(feature = "lcp-v2")]
+            V2GetBlockRangeAuth | V2GetFilterHeaders => (Stream, VERIFICATION),
         };
         Route { reply, index }
+    }
+
+    /// A [`V2_SERVICE`] method
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) fn is_v2(self) -> bool {
+        self.name().starts_with(V2)
     }
 
     /// Wire name (= the `method` metric label)
@@ -123,8 +202,23 @@ impl Method {
     }
 
     /// `/{service}/{method}` → its method (`None` = no such variant)
+    #[cfg(not(feature = "lcp-v2"))]
     fn of(path: &str) -> Option<Self> {
         path.strip_prefix(SERVICE)?.parse().ok()
+    }
+
+    /// `/{service}/{method}` → its method (`None` = no such variant, or the other service's)
+    ///
+    /// - the one path lookup: the gRPC router's ([`Self::resolve`]) + call framing's
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) fn of(path: &str) -> Option<Self> {
+        use strum::VariantArray as _;
+        if let Some(name) = path.strip_prefix(V2_SERVICE) {
+            let v2 = |method: &&Self| method.name().strip_prefix(V2) == Some(name);
+            return Self::VARIANTS.iter().find(v2).copied();
+        }
+        let method: Self = path.strip_prefix(SERVICE)?.parse().ok()?;
+        (!method.is_v2()).then_some(method)
     }
 
     /// Once per request, by the outermost layer (`HealthRoute`): every inner layer reads it back
@@ -140,13 +234,28 @@ impl Method {
     }
 
     /// Open until the served tip moves, idle between arrivals: no work slot, no latency to time
+    #[cfg(not(feature = "lcp-v2"))]
     pub(crate) fn is_subscription(self) -> bool {
         matches!(self, Self::GetMempoolStream)
     }
 
-    #[cfg(test)]
+    /// Idle between events (`StreamTip`: open for good): no work slot, no latency to time
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) fn is_subscription(self) -> bool {
+        matches!(self, Self::GetMempoolStream | Self::V2StreamTip)
+    }
+
+    #[cfg(all(test, not(feature = "lcp-v2")))]
     pub(crate) fn path(self) -> String {
         format!("{SERVICE}{}", self.name())
+    }
+
+    #[cfg(all(test, feature = "lcp-v2"))]
+    pub(crate) fn path(self) -> String {
+        match self.name().strip_prefix(V2) {
+            Some(name) => format!("{V2_SERVICE}{name}"),
+            None => format!("{SERVICE}{}", self.name()),
+        }
     }
 }
 
@@ -159,6 +268,8 @@ impl Method {
 /// - `version` = the serving daemon's (`GetLightdInfo`), not this crate's
 /// - `max_address_rows` = receives one transparent-address request may walk
 /// - `indexes` = the configured ones: a method needing another = `UNIMPLEMENTED`
+/// - `tip_stream_depth` = how far below the served top a `StreamTip`'s `from` may be (time at the
+///   target block spacing)
 pub struct RouteDeps<S: ChainDataSource, V> {
     pub grpc_snapshots: GrpcSnapshots<V>,
     pub chain_view: Arc<ChainView<S>>,
@@ -167,6 +278,8 @@ pub struct RouteDeps<S: ChainDataSource, V> {
     pub version: &'static str,
     pub max_address_rows: NonZeroUsize,
     pub indexes: Vec<IndexKind>,
+    #[cfg(feature = "lcp-v2")]
+    pub tip_stream_depth: std::time::Duration,
 }
 
 /// Every method's answer before [`Routing::route`] (the listener serves health from bind on)
@@ -178,6 +291,10 @@ pub(crate) const STARTING: &str = "starting: not routed yet";
 /// - `reads` process-wide (every index read on a read thread: `read_pool.rs`)
 struct Wired<S: ChainDataSource, V> {
     routes: OnceLock<RouteDeps<S, V>>,
+    #[cfg(feature = "lcp-v2")]
+    transports: OnceLock<Vec<zingod_proto::proto::lightclient_v2::TransportEndpoint>>,
+    #[cfg(feature = "lcp-v2")]
+    tip_log: OnceLock<Arc<crate::tip_log::TipLog>>,
     tree_states: Arc<tree_state::Memos<V>>,
     reads: ReadPool,
 }
@@ -194,7 +311,24 @@ impl<S: ChainDataSource, V> Clone for Dispatch<S, V> {
 
 impl<S: ChainDataSource, V: PinnedView> Dispatch<S, V> {
     pub(crate) fn new(reads: ReadPool) -> Self {
-        Self(Arc::new(Wired { routes: OnceLock::new(), tree_states: Arc::default(), reads }))
+        Self(Arc::new(Wired {
+            routes: OnceLock::new(),
+            #[cfg(feature = "lcp-v2")]
+            transports: OnceLock::new(),
+            #[cfg(feature = "lcp-v2")]
+            tip_log: OnceLock::new(),
+            tree_states: Arc::default(),
+            reads,
+        }))
+    }
+
+    /// `GetServerInfoResponse.transports`, once, at bind (unset = none listed)
+    #[cfg(feature = "lcp-v2")]
+    pub(crate) fn advertise(
+        &self,
+        transports: Vec<zingod_proto::proto::lightclient_v2::TransportEndpoint>,
+    ) {
+        assert!(self.0.transports.set(transports).is_ok(), "transports advertised twice");
     }
 
     pub(crate) fn routing(&self) -> Routing<S, V> {
@@ -236,6 +370,13 @@ impl<S: ChainDataSource, V: PinnedView> Wired<S, V> {
                 _ => self.handle(routes, method, body).await,
             },
         };
+        // v2 errors = a code alone (draft ZIP "Errors": no message, no details), a method this
+        // server does not know included
+        #[cfg(feature = "lcp-v2")]
+        let answered = match path.starts_with(V2_SERVICE) {
+            true => answered.map_err(|status| Status::new(status.code(), "")),
+            false => answered,
+        };
         answered.unwrap_or_else(Status::into_http)
     }
 
@@ -262,6 +403,19 @@ impl<S: ChainDataSource, V: PinnedView> Wired<S, V> {
             let served = served()?;
             let reader = view(served.views().compact_block(), method);
             Ok::<_, Status>(blocks::CompactBlocks { served, reader, reads: self.reads.clone() })
+        };
+        #[cfg(feature = "lcp-v2")]
+        let compact_blocks_v2 = || {
+            let served = served()?;
+            let reader = view(served.views().compact_block_v2(), method);
+            Ok::<_, Status>(v2::CompactBlocks { served, reader, reads: self.reads.clone() })
+        };
+        #[cfg(feature = "verification")]
+        let verification = || {
+            let served = served()?;
+            let reader = view(served.views().verification_v2(), method);
+            let reads = self.reads.clone();
+            Ok::<_, Status>(verification::Verification { served, reader, reads })
         };
         let tree_states = || {
             // the NFS publish itself: memo identity (`served()` = its served tip)
@@ -330,6 +484,72 @@ impl<S: ChainDataSource, V: PinnedView> Wired<S, V> {
             }
             GetLightdInfo => info::get_lightd_info(&grpc_snapshot, routes.network, routes.version),
             GetStandardFee => info::get_standard_fee(&grpc_snapshot, routes.network),
+            #[cfg(feature = "lcp-v2")]
+            V2GetServerInfo => {
+                let blocks = compact_blocks_v2()?;
+                let capabilities = [
+                    Some(zingod_proto::proto::lightclient_v2::Capability::LightClient),
+                    #[cfg(feature = "verification")]
+                    verification::capability(&routes.indexes),
+                ];
+                let served = (routes.version, &capabilities[..]);
+                let transports = self.transports.get().map_or(&[][..], Vec::as_slice);
+                let request = decode(&request)?;
+                v2::get_server_info(&grpc_snapshot, blocks, served, transports, request).await
+            }
+            #[cfg(feature = "lcp-v2")]
+            V2GetCompactBlockRange => {
+                v2::get_compact_block_range(compact_blocks_v2()?, decode(&request)?).await
+            }
+            #[cfg(feature = "lcp-v2")]
+            V2GetBlock => {
+                v2::get_block(compact_blocks_v2()?, &routes.validators, decode(&request)?).await
+            }
+            #[cfg(feature = "lcp-v2")]
+            V2StreamTip => {
+                let from = tip_stream::from(decode(&request)?)?;
+                served()?;
+                // fed from the first stream on (no v2 client = no validator fetch)
+                let log = self.tip_log.get_or_init(|| {
+                    let sources = tip_stream::TipSources {
+                        snapshots: routes.grpc_snapshots.clone(),
+                        validators: routes.validators.clone(),
+                        reads: self.reads.clone(),
+                    };
+                    tip_stream::spawn(sources, routes.tip_stream_depth)
+                });
+                tip_stream::stream_tip(log, from).await
+            }
+            #[cfg(feature = "lcp-v2")]
+            V2GetStandardFee => v2::get_standard_fee(&grpc_snapshot, routes.network),
+            #[cfg(feature = "lcp-v2")]
+            V2SendTransaction => {
+                let (view, utxos) = (&routes.chain_view, &routes.grpc_snapshots);
+                v2::send_transaction(view, utxos, routes.network, decode(&request)?).await
+            }
+            #[cfg(feature = "lcp-v2")]
+            V2GetSubtreeRoots => v2::get_subtree_roots(&tree_states()?, decode(&request)?).await,
+            #[cfg(feature = "verification")]
+            V2GetBlockAuth => {
+                verification::get_block_auth(verification()?, decode(&request)?).await
+            }
+            #[cfg(feature = "verification")]
+            V2GetBlockRangeAuth => {
+                verification::get_block_range_auth(verification()?, decode(&request)?).await
+            }
+            #[cfg(feature = "verification")]
+            V2GetHistoryProof => {
+                verification::get_history_proof(verification()?, decode(&request)?).await
+            }
+            #[cfg(feature = "verification")]
+            V2GetFilterHeaders => {
+                verification::get_filter_headers(verification()?, decode(&request)?)
+            }
+            #[cfg(all(feature = "lcp-v2", not(feature = "verification")))]
+            V2GetBlockAuth | V2GetBlockRangeAuth | V2GetHistoryProof | V2GetFilterHeaders => {
+                let method = method.name();
+                Err(Status::unimplemented(format!("{method} needs the verification feature")))
+            }
         }
     }
 }
@@ -405,13 +625,62 @@ mod tests {
                 Some((name.trim(), reply))
             })
             .collect();
-        let drifted: Vec<_> = Method::VARIANTS
-            .iter()
+        let methods = Method::VARIANTS.iter();
+        #[cfg(feature = "lcp-v2")]
+        let methods = methods.filter(|method| !method.is_v2());
+        let drifted: Vec<_> = methods
             .map(|method| (method.name(), method.route().reply))
             .filter(|(name, reply)| declared.get(name) != Some(reply))
             .map(|(name, reply)| (name, reply, declared.get(name)))
             .collect();
         assert!(drifted.is_empty(), "methods vs service.proto (name, ours, proto's): {drifted:?}");
+    }
+
+    /// v2: every `IndexService` rpc = one `v2.` method, its `Reply` = the proto's response side
+    ///
+    /// - each service's path → its own method only (v2 names on v1's path, v1 names on v2's = none)
+    #[cfg(feature = "lcp-v2")]
+    #[test]
+    fn every_v2_method_replies_as_the_proto_declares() {
+        let proto = include_str!("../../zingod-proto/proto/lightclient_v2.proto");
+        let declared: std::collections::BTreeMap<&str, Reply> = proto
+            .lines()
+            .filter_map(|line| {
+                let (name, rest) = line.trim().strip_prefix("rpc ")?.split_once('(')?;
+                let returns = rest.split_once("returns")?.1.trim_start();
+                let reply =
+                    if returns.starts_with("(stream ") { Reply::Stream } else { Reply::One };
+                Some((name.trim(), reply))
+            })
+            .collect();
+        let ours: std::collections::BTreeMap<&str, Reply> = Method::VARIANTS
+            .iter()
+            .filter_map(|method| Some((method.name().strip_prefix("v2.")?, method.route().reply)))
+            .collect();
+        assert_eq!(declared.len(), 11, "IndexService rpcs parsed");
+        assert_eq!(ours, declared, "v2 methods vs lightclient_v2.proto (name → reply)");
+
+        // call framing + gRPC name a method by its full path: each rpc resolves to its own
+        let v1 = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
+        let v2 = "/zcash.lightclient.v2.IndexService/";
+        let resolved: std::collections::BTreeMap<&str, Option<&str>> = declared
+            .keys()
+            .map(|&rpc| (rpc, Method::of(&format!("{v2}{rpc}")).map(|method| &method.name()[3..])))
+            .collect();
+        let own: std::collections::BTreeMap<&str, Option<&str>> =
+            declared.keys().map(|&rpc| (rpc, Some(rpc))).collect();
+        assert_eq!(resolved, own, "every proto rpc's full path → its own v2 method");
+        #[rustfmt::skip]
+        let cases = [
+            (format!("{v1}GetBlock"),         Some(Method::GetBlock)),
+            (format!("{v1}v2.GetServerInfo"), None),
+            (format!("{v2}v2.GetServerInfo"), None),
+            (format!("{v2}GetLightdInfo"),    None),
+            (format!("{v1}GetServerInfo"),    None),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(Method::of(&path), expected, "{path}");
+        }
     }
 
     /// Routed with only tree_state configured, nothing served yet:
