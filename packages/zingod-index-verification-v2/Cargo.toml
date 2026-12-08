@@ -1,0 +1,55 @@
+[package]
+name = "zingod-index-verification-v2"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Light client protocol v2 verification index: block auth records, filter headers, ZIP 221 history tree nodes"
+
+[dependencies]
+blake2b_simd = { version = "1", optional = true }
+bytes = { workspace = true, optional = true }
+primitive-types = { version = "0.12", default-features = false, optional = true }
+prost = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+zcash_protocol = { workspace = true, optional = true }
+zingod-consensus = { workspace = true, optional = true }
+zingod-index-compact-block-v2 = { workspace = true, optional = true }
+zingod-persistence = { workspace = true, optional = true }
+zingod-primitives = { workspace = true, optional = true }
+zingod-proto = { workspace = true, optional = true }
+zingod-sync = { workspace = true, optional = true }
+
+[dev-dependencies]
+zingod-index-tree-state = { workspace = true }
+zingod-persistence = { workspace = true, features = ["testing"] }
+zingod-source = { workspace = true, features = ["testing"] }
+zingod-sync = { workspace = true, features = ["testing"] }
+
+[features]
+# the index itself (off: an empty crate, as zingod-index-compact-block-v2)
+# - tree-state's + source's features = the tests' (dev-dependency features, off with it)
+verification = [
+    "zingod-index-tree-state/lcp-v2",
+    "zingod-source/verification",
+    "dep:blake2b_simd",
+    "dep:bytes",
+    "dep:primitive-types",
+    "dep:prost",
+    "dep:thiserror",
+    "dep:zcash_protocol",
+    "dep:zingod-consensus",
+    "dep:zingod-index-compact-block-v2",
+    "dep:zingod-persistence",
+    "dep:zingod-primitives",
+    "dep:zingod-proto",
+    "dep:zingod-sync",
+    "zingod-index-compact-block-v2/lcp-v2",
+    "zingod-primitives/verification",
+    "zingod-proto/lightclient-v2",
+    "zingod-sync/verification",
+]
+
+[lints.rust]
+unreachable_pub = "warn"
