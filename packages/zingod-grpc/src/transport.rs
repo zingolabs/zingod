@@ -41,6 +41,13 @@ use crate::summary::{self, INTERVAL};
 use crate::tcp_info;
 use crate::{metrics, GrpcLimits, HostCapacity};
 
+#[cfg(feature = "quic")]
+mod framing;
+#[cfg(feature = "quic")]
+mod quic;
+#[cfg(feature = "quic")]
+pub use quic::{QuicKey, QuicKeyError, QuicListener};
+
 /// Per-stream send buffer (flow control paces from here: a slow wallet backs up itself, not the
 /// server)
 const SEND_BUFFER: usize = 64 * 1024;
@@ -86,6 +93,10 @@ pub struct GrpcService<S: ChainDataSource, V> {
     retire: Retire,
     grpc_web: bool,
     origin_gate: Arc<crate::OriginGate>,
+    #[cfg(feature = "lcp-v2")]
+    public_url: Option<String>,
+    #[cfg(feature = "quic")]
+    quic: Option<QuicListener>,
 }
 
 /// Boot-time only: a bound server never fails ([`BoundGrpcService::run`] returns `()`)
@@ -95,6 +106,9 @@ pub enum GrpcServeError {
     Bind(#[source] std::io::Error),
     #[error("starting {reads} read + {scans} scan threads: {source}")]
     ReadThreads { reads: NonZeroUsize, scans: NonZeroUsize, source: rayon::ThreadPoolBuildError },
+    #[cfg(feature = "quic")]
+    #[error("binding the QUIC endpoint: {0}")]
+    QuicBind(String),
 }
 
 impl<S: ChainDataSource, V: PinnedView> GrpcService<S, V> {
@@ -128,7 +142,25 @@ impl<S: ChainDataSource, V: PinnedView> GrpcService<S, V> {
             retire,
             grpc_web: false,
             origin_gate,
+            #[cfg(feature = "lcp-v2")]
+            public_url: None,
+            #[cfg(feature = "quic")]
+            quic: None,
         })
+    }
+
+    /// `https://host[:port]` listed in `GetServerInfoResponse.transports` (unset = not listed)
+    #[cfg(feature = "lcp-v2")]
+    pub fn with_public_url(mut self, url: String) -> Self {
+        self.public_url = Some(url);
+        self
+    }
+
+    /// Serves v2 over QUIC too, under this listener's caps + admission (`transport/quic.rs`)
+    #[cfg(feature = "quic")]
+    pub fn with_quic(mut self, quic: QuicListener) -> Self {
+        self.quic = Some(quic);
+        self
     }
 
     /// Serve gRPC-web (browser) clients too: permissive CORS (`*`) on this listener, native
@@ -218,6 +250,8 @@ fn http(tasks: &TaskMonitor) -> auto::Builder<Timed> {
 pub struct BoundGrpcService<S: ChainDataSource, V> {
     server: GrpcService<S, V>,
     listener: TcpListener,
+    #[cfg(feature = "quic")]
+    quic: Option<iroh::Endpoint>,
 }
 
 impl<S: ChainDataSource, V: PinnedView> GrpcService<S, V> {
@@ -225,7 +259,33 @@ impl<S: ChainDataSource, V: PinnedView> GrpcService<S, V> {
     /// failure (#1081))
     pub async fn bind(self) -> Result<BoundGrpcService<S, V>, GrpcServeError> {
         let listener = TcpListener::bind(self.bind).await.map_err(GrpcServeError::Bind)?;
-        Ok(BoundGrpcService { server: self, listener })
+        #[cfg(feature = "quic")]
+        let quic = match &self.quic {
+            Some(quic) => Some(quic::bind(quic).await?),
+            None => None,
+        };
+        #[cfg(feature = "lcp-v2")]
+        {
+            use zingod_proto::proto::lightclient_v2::{Transport, TransportEndpoint};
+            let endpoint = |transport: Transport, address: &String, public_key: Vec<u8>| {
+                let (transport, address) = (transport.into(), address.clone());
+                TransportEndpoint { transport, address, public_key }
+            };
+            let grpc = self.public_url.iter().map(|url| endpoint(Transport::Grpc, url, Vec::new()));
+            #[cfg(feature = "quic")]
+            let grpc =
+                grpc.chain(self.quic.as_ref().zip(quic.as_ref()).and_then(|(quic, bound)| {
+                    let public_key = bound.id().as_bytes().to_vec();
+                    Some(endpoint(Transport::Quic, quic.public_address.as_ref()?, public_key))
+                }));
+            self.dispatch.advertise(grpc.collect());
+        }
+        Ok(BoundGrpcService {
+            server: self,
+            listener,
+            #[cfg(feature = "quic")]
+            quic,
+        })
     }
 }
 
@@ -278,6 +338,8 @@ impl<S: ChainDataSource, V: PinnedView> BoundGrpcService<S, V> {
     pub async fn run(self, cancel: CancellationToken) {
         let drain_timeout = self.server.limits.drain_timeout;
         let connections = TaskTracker::new();
+        #[cfg(feature = "quic")]
+        let quic = self.quic.clone();
         self.accept(&cancel, &connections).await;
         connections.close();
         let open = connections.len();
@@ -288,10 +350,17 @@ impl<S: ChainDataSource, V: PinnedView> BoundGrpcService<S, V> {
         if tokio::time::timeout(drain_timeout, connections.wait()).await.is_err() {
             warn!(open = connections.len(), timeout = ?drain_timeout, "Drain timed out, dropping");
         }
+        #[cfg(feature = "quic")]
+        if let Some(quic) = quic {
+            quic.close().await;
+        }
     }
 
     /// Until `cancel`, each connection on `connections` (return drops the listener)
     async fn accept(self, cancel: &CancellationToken, connections: &TaskTracker) {
+        #[cfg(feature = "quic")]
+        let Self { server, listener, quic } = self;
+        #[cfg(not(feature = "quic"))]
         let Self { server, listener } = self;
         if let Some(tls) = &server.tls {
             tokio::spawn(tls.reload(cancel.clone()).instrument(Span::current()));
@@ -322,6 +391,11 @@ impl<S: ChainDataSource, V: PinnedView> BoundGrpcService<S, V> {
             origin_gate: server.origin_gate,
             cancel: cancel.clone(),
         });
+        #[cfg(feature = "quic")]
+        if let Some(endpoint) = quic {
+            let accepting = quic::accept(Arc::clone(&shared), endpoint, connections.clone());
+            tokio::spawn(accepting.instrument(Span::current()));
+        }
         let (parked, admission) = (Arc::clone(&shared.parked), Arc::clone(&shared.admission));
         let sweep = crate::stall::reclaim_idle(parked, admission, cancel.clone());
         tokio::spawn(sweep.instrument(Span::current()));
