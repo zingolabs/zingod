@@ -23,6 +23,8 @@ mod writer;
 pub use self::metrics::METRICS;
 pub(crate) use fetch::fetch_at;
 pub use fetch::{fetch, Checked};
+#[cfg(feature = "lcp-v2")]
+pub use finalized_stream::TreeNodeSink;
 pub use finalized_stream::{FeeSink, FinalizedStream, Run, Step, Subscription, Weight};
 pub use follower::{FinalizedFollower, FollowError};
 pub use handle::IndexHandle;

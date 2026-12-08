@@ -110,6 +110,12 @@ not), `changed()` (after each commit; `false` = writer gone).
 back from its stored fees), compact-block pops one per step, so the two stay in step with either
 one ahead.
 
+Feature `lcp-v2` (off by default) adds `IndexKind::CompactBlockV2` (folded after
+tree-state) and `TreeNodeSink` = `FinalizedStream<BlockTreeNodes>`: tree-state → compact-block-v2,
+same contract (held heights read back off tree-state's tables). compact-block-v2 also takes a
+`FeeSink` subscription. Feature `verification` (off by default; brings `lcp-v2`) adds
+`IndexKind::VerificationV2`, folded after compact-block-v2.
+
 ## Failure: panic, never `Err`
 
 | Failure | Panic message |

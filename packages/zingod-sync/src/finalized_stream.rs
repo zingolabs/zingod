@@ -55,6 +55,17 @@ impl Weight for BlockFees {
 /// Per-block transaction fees: utxo-set → compact-block, one per finalized step
 pub type FeeSink = FinalizedStream<BlockFees>;
 
+#[cfg(feature = "lcp-v2")]
+impl Weight for zingod_primitives::types::BlockTreeNodes {
+    fn weight(&self) -> usize {
+        self.footprint()
+    }
+}
+
+/// Per-block completed tree nodes: tree-state → compact-block-v2, one per finalized step
+#[cfg(feature = "lcp-v2")]
+pub type TreeNodeSink = FinalizedStream<zingod_primitives::types::BlockTreeNodes>;
+
 /// One step, the same for every subscriber
 ///
 /// - `FinalizedTip` = the block at the chain's finalized tip (apply, then commit: caught up)

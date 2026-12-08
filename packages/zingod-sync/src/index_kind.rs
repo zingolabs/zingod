@@ -11,15 +11,27 @@ pub enum IndexKind {
     BlockHash,
     UtxoSet,
     TxidLocation,
+    #[cfg(feature = "lcp-v2")]
+    CompactBlockV2,
+    #[cfg(feature = "verification")]
+    VerificationV2,
 }
 
 impl IndexKind {
-    /// Fold order (utxo-set before compact-block: its fees)
-    pub const ALL: [Self; 6] = [
+    const COUNT: usize =
+        6 + cfg!(feature = "lcp-v2") as usize + cfg!(feature = "verification") as usize;
+
+    /// Fold order (utxo-set before both compact-block indexes: its fees, tree-state before
+    /// compact-block-v2 + verification-v2: its nodes, its roots)
+    pub const ALL: [Self; Self::COUNT] = [
         Self::UtxoSet,
         Self::CompactBlock,
         Self::BlockHash,
         Self::TreeState,
+        #[cfg(feature = "lcp-v2")]
+        Self::CompactBlockV2,
+        #[cfg(feature = "verification")]
+        Self::VerificationV2,
         Self::TransparentAddress,
         Self::TxidLocation,
     ];
@@ -34,6 +46,10 @@ impl IndexKind {
             Self::BlockHash => "block_hash",
             Self::UtxoSet => "utxo_set",
             Self::TxidLocation => "txid_location",
+            #[cfg(feature = "lcp-v2")]
+            Self::CompactBlockV2 => "compact_block_v2",
+            #[cfg(feature = "verification")]
+            Self::VerificationV2 => "verification_v2",
         }
     }
 }

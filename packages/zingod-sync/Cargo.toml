@@ -38,5 +38,9 @@ unsafe_code = "forbid"
 unreachable_pub = "warn"
 
 [features]
+# compact-block-v2 index kind + tree-state → compact-block-v2 sink
+lcp-v2 = ["zingod-primitives/lcp-v2"]
+# verification-v2 index kind
+verification = ["lcp-v2", "zingod-primitives/verification"]
 # `SyncProgress::fixed` (no follower), `testing` (index-writer test kit)
 testing = ["dep:proptest", "tokio/test-util", "zingod-persistence/testing"]
