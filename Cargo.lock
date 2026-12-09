@@ -1172,7 +1172,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 [[package]]
 name = "equihash"
 version = "0.3.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -1192,7 +1192,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1220,7 +1220,7 @@ dependencies = [
 [[package]]
 name = "f4jumble"
 version = "0.1.2"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "blake2b_simd",
 ]
@@ -1996,8 +1996,9 @@ dependencies = [
 
 [[package]]
 name = "incrementalmerkletree"
-version = "0.9.0"
-source = "git+https://github.com/elicbarbieri/incrementalmerkletree.git?rev=d5e07689456e0be0154934aa39d347a9e5f18765#d5e07689456e0be0154934aa39d347a9e5f18765"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a3219af97e23b350fa88ac560a9820cf718c008aa0eeb12d31a0eaeb9465e23"
 dependencies = [
  "either",
  "proptest",
@@ -2637,7 +2638,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orchard"
 version = "0.16.0"
-source = "git+https://github.com/elicbarbieri/orchard.git?rev=426f5c77a7e1eab302f1088db6ac7679865d7ee4#426f5c77a7e1eab302f1088db6ac7679865d7ee4"
+source = "git+https://github.com/elicbarbieri/orchard.git?rev=4c9178ae01d549071f5542376a65bf44ab8c9618#4c9178ae01d549071f5542376a65bf44ab8c9618"
 dependencies = [
  "aes",
  "bitvec",
@@ -3506,7 +3507,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3575,7 +3576,7 @@ dependencies = [
 [[package]]
 name = "sapling-crypto"
 version = "0.9.0"
-source = "git+https://github.com/elicbarbieri/sapling-crypto.git?rev=3c14da616116271fdf48ec032bbf31195e5f6c7f#3c14da616116271fdf48ec032bbf31195e5f6c7f"
+source = "git+https://github.com/elicbarbieri/sapling-crypto.git?rev=0776242d881c65ce9184c5f7dbb185cbe3d72de6#0776242d881c65ce9184c5f7dbb185cbe3d72de6"
 dependencies = [
  "aes",
  "bellman",
@@ -3885,9 +3886,9 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sinsemilla"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72744738b764bb3bb7bb5dcf71b62d19c2de8a09f850a7388f6088f244037299"
+checksum = "ae8be47763e68830322a21f6f79ed3f69910f7613d190844f054425c5740615d"
 dependencies = [
  "group",
  "pasta_curves",
@@ -4082,10 +4083,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5141,7 +5142,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.14.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "bech32",
  "bs58",
@@ -5153,8 +5154,8 @@ dependencies = [
 
 [[package]]
 name = "zcash_encoding"
-version = "0.5.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+version = "0.5.1"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "corez",
  "hex",
@@ -5188,8 +5189,8 @@ dependencies = [
 
 [[package]]
 name = "zcash_primitives"
-version = "0.31.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+version = "0.31.1"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -5218,7 +5219,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.11.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "corez",
  "document-features",
@@ -5258,8 +5259,8 @@ dependencies = [
 
 [[package]]
 name = "zcash_transparent"
-version = "0.11.0"
-source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7#605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7"
+version = "0.11.1"
+source = "git+https://github.com/elicbarbieri/librustzcash.git?rev=7c11ca0c1420cefdaf75b55a71dde1554313880c#7c11ca0c1420cefdaf75b55a71dde1554313880c"
 dependencies = [
  "bip32",
  "bs58",
@@ -5283,7 +5284,7 @@ dependencies = [
 [[package]]
 name = "zebra-chain"
 version = "15.0.0"
-source = "git+https://github.com/elicbarbieri/zebra.git?rev=ebabeee504850bb9dc0b9a76de158dbc68503220#ebabeee504850bb9dc0b9a76de158dbc68503220"
+source = "git+https://github.com/elicbarbieri/zebra.git?rev=f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0#f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0"
 dependencies = [
  "bech32",
  "bitflags 2.13.0",
@@ -5342,7 +5343,7 @@ dependencies = [
 [[package]]
 name = "zebra-network"
 version = "15.0.0"
-source = "git+https://github.com/elicbarbieri/zebra.git?rev=ebabeee504850bb9dc0b9a76de158dbc68503220#ebabeee504850bb9dc0b9a76de158dbc68503220"
+source = "git+https://github.com/elicbarbieri/zebra.git?rev=f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0#f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0"
 dependencies = [
  "bitflags 2.13.0",
  "byteorder",
@@ -5380,7 +5381,7 @@ dependencies = [
 [[package]]
 name = "zebra-test"
 version = "5.0.0"
-source = "git+https://github.com/elicbarbieri/zebra.git?rev=ebabeee504850bb9dc0b9a76de158dbc68503220#ebabeee504850bb9dc0b9a76de158dbc68503220"
+source = "git+https://github.com/elicbarbieri/zebra.git?rev=f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0#f595eec5f9167a54bc7e2d3dc40df32cfd4e8ae0"
 dependencies = [
  "color-eyre",
  "futures",
