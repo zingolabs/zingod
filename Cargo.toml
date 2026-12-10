@@ -115,10 +115,10 @@ zingod-traffic = { path = "packages/zingod-traffic", version = "1.2.0" }
 zingod-chainview = { path = "packages/zingod-chainview", version = "1.2.0" }
 zingod-grpc-snapshot = { path = "packages/zingod-grpc-snapshot", version = "1.2.0" }
 zingod-grpc = { path = "packages/zingod-grpc", version = "1.2.0" }
-# p2p layer (zingod-peers): zebra v7.0.0 (mainnet NU7) on the same librustzcash/orchard/sapling forks patched below
-zebra-chain = { git = "https://github.com/elicbarbieri/zebra.git", rev = "ebabeee504850bb9dc0b9a76de158dbc68503220", version = "15.0.0" }
-zebra-network = { git = "https://github.com/elicbarbieri/zebra.git", rev = "ebabeee504850bb9dc0b9a76de158dbc68503220", version = "15.0.0" }
-zebra-test = { git = "https://github.com/elicbarbieri/zebra.git", rev = "ebabeee504850bb9dc0b9a76de158dbc68503220", version = "5.0.0" }
+# p2p layer (zingod-peers): zebra fork `lazy-network-nu8`, on the librustzcash rev patched below
+zebra-chain = { git = "https://github.com/elicbarbieri/zebra.git", rev = "08ffbbf05ad2a0b256888b0244be073413fc8823", version = "17.0.0" }
+zebra-network = { git = "https://github.com/elicbarbieri/zebra.git", rev = "08ffbbf05ad2a0b256888b0244be073413fc8823", version = "18.0.0" }
+zebra-test = { git = "https://github.com/elicbarbieri/zebra.git", rev = "08ffbbf05ad2a0b256888b0244be073413fc8823", version = "6.1.0" }
 # Height → gRPC-framed compact block, served as contiguous mmap spans
 zingod-index-compact-block = { path = "packages/zingod-index-compact-block", version = "1.2.0" }
 # Block hash <-> height: the locator every by-hash request resolves through.
