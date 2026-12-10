@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     slice,
     time::{Duration, Instant},
 };
@@ -193,7 +194,7 @@ impl<H: Hashable + HashSer + Clone> PoolRun<H> {
             let in_run = usize::try_from(leaf - start).expect("run fits usize");
             ends.partition_point(|&(_, through)| through <= in_run)
         };
-        let appended = frontier.append_batch_visiting(leaves, |first, nodes| {
+        let visited = frontier.append_batch_visiting(&leaves, |first, nodes| {
             for (index, node) in (first.index()..).zip(nodes) {
                 let addr = Address::from_parts(first.level(), index);
                 let block = block_of(u64::from(addr.max_position()));
@@ -205,7 +206,9 @@ impl<H: Hashable + HashSer + Clone> PoolRun<H> {
                     out[block].subtrees.insert(index, SubtreeEntry { root, end_height });
                 }
             }
+            Ok::<(), Infallible>(())
         });
+        let Ok(appended) = visited;
         assert!(appended, "commitment tree full");
         out
     }

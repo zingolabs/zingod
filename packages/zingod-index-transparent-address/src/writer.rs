@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use zcash_protocol::TxId;
 use zingod_persistence::{BlockChanges, MapRead, Store};
 use zingod_primitives::types::Block;
 use zingod_sync::{
@@ -79,7 +80,7 @@ pub fn fold<V: MapRead>(
         // coinbase inputs elided upstream (`zingod-source` decode.rs)
         let mut spent = out.map(SPENT);
         for input in &tx.transparent.inputs {
-            let key = encode_spent_key(input.txid(), input.n());
+            let key = encode_spent_key(&TxId::from_bytes(*input.hash()), input.n());
             spent.insert(&key, &encode_spend(&Spend { height, spender: tx.txid }));
         }
         let mut receives = out.map(RECEIVES);
@@ -148,7 +149,7 @@ mod tests {
         let (coinbase, spender) = (chain.tx(chain.genesis(), 0).txid, chain.tx(one, 1).txid);
         let spent: Vec<_> = changes.inserts(SPENT).map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
         let spend = encode_spend(&Spend { height: h(1), spender });
-        let spent_key = encode_spent_key(paid.txid(), paid.n());
+        let spent_key = encode_spent_key(&coinbase, paid.n());
         assert_eq!(spent, vec![(spent_key.to_vec(), spend.to_vec())], "spent: alice's outpoint");
         let bob_receive = ReceiveRow {
             key: ReceiveKey { address: bob, height: h(1), txid: spender, vout: 0 },

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::value::Zatoshis;
+use zcash_protocol::TxId;
 use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::PeerTxId;
 use zingod_source::decode_transaction;
@@ -145,7 +146,7 @@ pub(crate) fn judge(
 
 /// `at` among the held transactions' outputs (a parent still unmined)
 fn held(view: &ChainViewSnapshot, at: &OutPoint) -> Option<Zatoshis> {
-    let parent = view.mempool.get(at.txid())?;
+    let parent = view.mempool.get(&TxId::from_bytes(*at.hash()))?;
     let tx = decode_transaction(parent.raw()).ok()?;
     let index = usize::try_from(at.n()).expect("u32 fits usize");
     tx.transparent.outputs.get(index).map(|output| output.value)

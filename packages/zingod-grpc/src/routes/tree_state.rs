@@ -385,7 +385,7 @@ mod tests {
         use tower::Service as _;
 
         let upgrades = LocalNetwork::from_activation_heights(|upgrade| match upgrade {
-            NetworkUpgrade::Nu7 => None,
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
             NetworkUpgrade::Nu6_3 => Some(h(3)),
             NetworkUpgrade::Nu5 | NetworkUpgrade::Nu6 | NetworkUpgrade::Nu6_1 => Some(h(2)),
             NetworkUpgrade::Nu6_2 => Some(h(2)),
