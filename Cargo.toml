@@ -155,8 +155,8 @@ debug = true
 opt-level = 3
 
 # Lazy point decompression (`CompressedTransaction`: block decode w/o curve arithmetic) on the NU8 pre-releases
-# - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v8, one rev for every crate
-#   in the graph (same rev as the zebra fork's own patch, so the types that cross agree)
+# - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v8, one rev graph-wide
+#   (= the zebra fork's own patch rev: one version of every type crossing between them)
 # - drop once `CompressedTransaction` ships in a zcash_primitives release
 [patch.crates-io]
 zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
