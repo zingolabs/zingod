@@ -40,14 +40,16 @@ publish = false
 [workspace.dependencies]
 
 # Librustzcash
-incrementalmerkletree = "0.9"
-orchard = { version = "0.16", default-features = false, features = ["multicore"] }
-sapling-crypto = "0.9"
-zcash_address = "0.14.0"
-zcash_protocol = { version = "0.11.0", features = ["local-consensus"] }
-zcash_primitives = "0.31.0"
-zcash_script = { version = "0.6", default-features = false }
-zcash_transparent = "0.11.0"
+incrementalmerkletree = "0.9.2"
+# runtime-precomputation = weighted-table MerkleCRH (tree-state hashing), off by default
+orchard = { version = "=0.17.0-pre.0", default-features = false, features = ["multicore", "runtime-precomputation"] }
+sapling-crypto = "=0.10.0-pre.0"
+zcash_address = "=0.15.0-pre.0"
+zcash_encoding = "=0.6.0-pre.0"
+zcash_protocol = { version = "=0.12.0-pre.0", features = ["local-consensus"] }
+zcash_primitives = "=0.32.0-pre.0"
+zcash_script = { version = "=0.7.0-pre.0", default-features = false }
+zcash_transparent = "=0.13.0-pre.0"
 
 # Runtime
 tokio = "1.38"
@@ -152,22 +154,19 @@ debug = true
 [profile.test.package."*"]
 opt-level = 3
 
-# Lazy point decompression stack (`CompressedTransaction`: block decode w/o curve arithmetic)
-# - orchard = zcash/orchard#562 + perf/merkle-crh-weighted, sapling-crypto = zcash/sapling-crypto#204
-#   + perf/pedersen-windowed, incrementalmerkletree = perf/combine-pairs (batched tree hashing),
-#   librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v6 (on the 0.11.0 / 0.31.0 NU7 release)
-# - Forks on the releases zebra v7.0.0 uses (orchard 0.16, sapling-crypto 0.9, incrementalmerkletree 0.9)
-# - drop each once released
+# Lazy point decompression (`CompressedTransaction`: block decode w/o curve arithmetic) on the NU8 pre-releases
+# - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v8, one rev for every crate
+#   in the graph (same rev as the zebra fork's own patch, so the types that cross agree)
+# - drop once `CompressedTransaction` ships in a zcash_primitives release
 [patch.crates-io]
-incrementalmerkletree = { git = "https://github.com/elicbarbieri/incrementalmerkletree.git", rev = "d5e07689456e0be0154934aa39d347a9e5f18765" }
-orchard = { git = "https://github.com/elicbarbieri/orchard.git", rev = "426f5c77a7e1eab302f1088db6ac7679865d7ee4" }
-sapling-crypto = { git = "https://github.com/elicbarbieri/sapling-crypto.git", rev = "3c14da616116271fdf48ec032bbf31195e5f6c7f" }
-zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
-zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
-zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
-zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
-zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
-equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "605917a30e76ca2bfe8eda7d6bfef8b0314fb7e7" }
+zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
+f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "6a01b6c5a8a9c63562ad4a498a44bca385ff5761" }
 
 # Release codegen a profiler can attribute to source lines (`release` stays lean)
 # - Frame pointers = other half, no Cargo key for them: pass
