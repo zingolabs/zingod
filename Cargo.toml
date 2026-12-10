@@ -41,7 +41,7 @@ publish = false
 
 # Librustzcash
 incrementalmerkletree = "0.9"
-orchard = { version = "0.16", default-features = false, features = ["multicore"] }
+orchard = { version = "0.16", default-features = false, features = ["multicore", "runtime-precomputation"] }
 sapling-crypto = "0.9"
 zcash_address = "0.14.0"
 zcash_protocol = { version = "0.11.0", features = ["local-consensus"] }
