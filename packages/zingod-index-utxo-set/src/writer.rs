@@ -155,7 +155,7 @@ pub(crate) fn fold_run<V: SequenceRead + MapRead>(
                     let missing = FoldError::MissingPrevout {
                         height,
                         txid: tx.txid,
-                        spent: *prevout.txid(),
+                        spent: TxId::from_bytes(*prevout.hash()),
                         vout: prevout.n(),
                     };
                     let value = unspent.remove(prevout).ok_or(missing)?;

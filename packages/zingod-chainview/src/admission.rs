@@ -77,7 +77,8 @@ pub(crate) fn admissible(
     let values = prevouts(&tx.transparent.inputs);
     let mut spent = Zatoshis::ZERO;
     for (at, input) in tx.transparent.inputs.iter().enumerate() {
-        let unknown = || Refused::UnknownPrevout { txid: *input.txid(), vout: input.n() };
+        let txid = TxId::from_bytes(*input.hash());
+        let unknown = || Refused::UnknownPrevout { txid, vout: input.n() };
         let value = values.get(at).copied().flatten().ok_or_else(unknown)?;
         spent = (spent + value).ok_or(Refused::Fee(FeeError::Overflow))?;
     }
