@@ -36,6 +36,20 @@ validators are unreachable.
 | `upgradeName`, `upgradeHeight`  | the next network upgrade after `blockHeight`, or empty and 0           |
 | `lightwalletProtocolVersion`    | the [protocol release](protocol.md) Zingod implements                  |
 
+## Server reflection
+
+Zingod always serves gRPC server reflection (`grpc.reflection.v1` and `v1alpha`), as lightwalletd
+does, so tools such as grpcurl need no `.proto` files:
+
+```sh
+grpcurl zingod.example:443 list
+grpcurl zingod.example:443 describe cash.z.wallet.sdk.rpc.CompactTxStreamer
+grpcurl zingod.example:443 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
+```
+
+It describes the [protocol release](protocol.md) Zingod implements and is answered even while the
+server is starting.
+
 ## Connection limits
 
 Defaults are shown; operators can change them.

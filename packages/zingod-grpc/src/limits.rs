@@ -97,7 +97,7 @@ impl Default for GrpcLimits {
             read_threads: const { non_zero(32) },
             // address-history scans apart: a flood of them never queues a block read
             scan_threads: const { non_zero(4) },
-            // past pepper-sync's longest legitimate backpressure (scanning a fetched batch)
+            // past a wallet's longest legitimate backpressure (scanning a fetched batch)
             unread_timeout: Duration::from_secs(300),
             // long-held wallet connections re-resolve DNS (gRPC A9)
             max_connection_age: Some(Duration::from_secs(30 * 60)),

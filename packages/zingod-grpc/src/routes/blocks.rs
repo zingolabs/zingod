@@ -70,7 +70,7 @@ impl<V: PinnedView> CompactBlocks<'_, V> {
         args::locate(self.served, self.served_through(), hash, method)
     }
 
-    /// NFS layer (pepper-sync's reorg check at the tip) = RAM, answered inline; else a read thread
+    /// NFS layer (a wallet's reorg check at the tip) = RAM, answered inline; else a read thread
     async fn read_by_height(self, height: BlockHeight) -> Result<Bytes, Status> {
         if height > self.served_through() {
             return Err(serve_error_status(ServeError::NotFound { height }));

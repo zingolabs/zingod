@@ -1147,6 +1147,141 @@ mod tests {
         assert_eq!(counted, want, "one request each, counted by its wire protocol");
     }
 
+    /// grpcurl's conversation over the real transport, with a server still booting (never routed):
+    /// - one stream, turn by turn: each answer read before the next request is sent
+    /// - methods advertised = the registry's, under both reflection versions
+    /// - holds no work slot, counted under its own `method`
+    #[tokio::test]
+    async fn reflection_describes_every_served_method_turn_by_turn_before_the_server_is_routed() {
+        use prost::Message as _;
+        use strum::VariantArray as _;
+        use tonic_reflection::pb::{v1, v1alpha};
+        use v1::server_reflection_request::MessageRequest as Ask;
+        use v1::server_reflection_response::MessageResponse as Answer;
+
+        const STREAMER: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let server = GrpcService::<ZcashLegacyRpcClient, DiskView>::new(
+            ANY_PORT,
+            GrpcLimits::default(),
+            CAPACITY,
+        )
+        .expect("read threads start");
+        let admission = server.admission();
+        let bound = server.bind().await.expect("binds");
+        let bind = bound.local_addr().expect("bound");
+        let cancel = CancellationToken::new();
+        let serving = tokio::spawn(bound.run(cancel.clone()));
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{bind}"))
+            .expect("a URI")
+            .connect()
+            .await
+            .expect("connects");
+        let ask = |asked| v1::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(asked),
+        };
+
+        let (asks, asked) = futures::channel::mpsc::unbounded();
+        asks.unbounded_send(ask(Ask::ListServices(String::new()))).expect("stream open");
+        let mut client = v1::server_reflection_client::ServerReflectionClient::new(channel.clone());
+        let mut answers = client.server_reflection_info(asked).await.expect("opens").into_inner();
+        let listed = answers.message().await.expect("readable").and_then(|a| a.message_response);
+        let held_mid_stream = admission.held();
+        let symbol = Ask::FileContainingSymbol(STREAMER.to_owned());
+        asks.unbounded_send(ask(symbol)).expect("stream still open after the first answer");
+        let described = answers.message().await.expect("readable").and_then(|a| a.message_response);
+        drop(asks);
+        let ended = answers.message().await.expect("OK trailers");
+
+        let alpha_ask = v1alpha::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                v1alpha::server_reflection_request::MessageRequest::ListServices(String::new()),
+            ),
+        };
+        // an unknown symbol under the 4 KiB message cap, then one over it: (code, answered)
+        let mut sized = Vec::new();
+        for kib in [3, 5] {
+            let unknown = ask(Ask::FileContainingSymbol("s".repeat(kib * 1024)));
+            let asked = futures::stream::iter([unknown]);
+            let mut answers =
+                client.server_reflection_info(asked).await.expect("opens").into_inner();
+            sized.push(match answers.message().await {
+                Ok(answer) => (Code::Ok, answer.is_some()),
+                Err(status) => (status.code(), false),
+            });
+        }
+        let mut alpha = v1alpha::server_reflection_client::ServerReflectionClient::new(channel);
+        let mut alpha_answers = alpha
+            .server_reflection_info(futures::stream::iter([alpha_ask]))
+            .await
+            .expect("opens")
+            .into_inner();
+        let alpha_listed =
+            alpha_answers.message().await.expect("readable").and_then(|a| a.message_response);
+        let alpha_ended = alpha_answers.message().await.expect("OK trailers");
+        cancel.cancel();
+        serving.await.expect("the serve task ran");
+
+        let Some(Answer::ListServicesResponse(listed)) = listed else {
+            panic!("ListServices answered {listed:?}");
+        };
+        let mut services: Vec<_> = listed.service.into_iter().map(|service| service.name).collect();
+        services.sort();
+        assert_eq!(services, [STREAMER, "grpc.reflection.v1.ServerReflection"], "v1 services");
+        let Some(Answer::FileDescriptorResponse(described)) = described else {
+            panic!("FileContainingSymbol answered {described:?}");
+        };
+        let mut advertised: Vec<String> = (described.file_descriptor_proto.iter())
+            .map(|file| prost_types::FileDescriptorProto::decode(&file[..]).expect("a descriptor"))
+            .flat_map(|file| file.service)
+            .flat_map(|service| service.method)
+            .filter_map(|method| method.name)
+            .collect();
+        advertised.sort();
+        let mut served: Vec<_> = Method::VARIANTS.iter().map(|method| method.name()).collect();
+        served.sort_unstable();
+        assert_eq!(advertised, served, "{STREAMER}'s described methods = the registry's");
+        assert_eq!((ended, alpha_ended), (None, None), "each stream ends once its requests do");
+        assert_eq!(held_mid_stream, 0, "an open reflection stream holds no work slot");
+        let Some(v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+            alpha_listed,
+        )) = alpha_listed
+        else {
+            panic!("v1alpha ListServices answered {alpha_listed:?}");
+        };
+        let mut alpha_services: Vec<_> =
+            alpha_listed.service.into_iter().map(|service| service.name).collect();
+        alpha_services.sort();
+        assert_eq!(
+            alpha_services,
+            [STREAMER, "grpc.reflection.v1alpha.ServerReflection"],
+            "v1alpha services"
+        );
+        // method, code, protocol → value
+        let mut counted: Vec<String> = (snapshotter.snapshot().into_vec().into_iter())
+            .filter(|(key, ..)| key.key().name() == "zingod.grpc.requests_total")
+            .map(|(key, .., value)| {
+                let labels: Vec<_> = key.key().labels().map(|label| label.value()).collect();
+                format!("{} {value:?}", labels.join(" "))
+            })
+            .collect();
+        counted.sort();
+        let want = [
+            "ServerReflectionInfo NotFound grpc Counter(1)",
+            "ServerReflectionInfo Ok grpc Counter(3)",
+        ];
+        assert_eq!(counted, want, "one per stream, by how it ended");
+        assert_eq!(
+            sized,
+            [(Code::NotFound, false), (Code::Ok, false)],
+            "3 KiB unknown symbol looked up; 5 KiB = over the cap, its stream ended unanswered"
+        );
+    }
+
     /// gRPC-web off (the default): the same preflight gets no CORS grant, so a browser is refused
     #[tokio::test]
     async fn grpc_web_off_refuses_a_preflight() {

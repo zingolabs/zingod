@@ -23,7 +23,7 @@ use zingod_source::ZcashLegacyRpcClient;
 use zingod_sync::IndexKind;
 use zingod_traffic::{Limits, TrafficBalancer, TrafficDriver, TrustedValidator};
 
-use crate::service::{Dispatch, Method, RouteDeps};
+use crate::service::{Dispatch, Method, RouteDeps, Rpc};
 
 /// Network the route tests declare (the transparent tests' addresses are mainnet encodings)
 pub(super) const MAINNET: NetworkType = NetworkType::Main;
@@ -192,7 +192,7 @@ pub(super) fn request_at(path: &str, message: Bytes) -> Request<Full<Bytes>> {
         .uri(format!("http://localhost{path}"))
         .body(Full::new(Bytes::from(framed)))
         .expect("request");
-    Method::resolve(&mut request);
+    Rpc::resolve(&mut request);
     request
 }
 

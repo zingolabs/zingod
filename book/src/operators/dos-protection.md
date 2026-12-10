@@ -39,7 +39,7 @@ Fixed, or sized from the host at startup:
 - Startup logs the connection limit as `Connection cap`. Under 256, Zingod refuses to start: raise
   the hard open-file limit (systemd `LimitNOFILE=`, docker `--ulimit nofile=`) or give it more
   memory.
-- A refusal ends a wallet's sync: pepper-sync and librustzcash do not retry.
+- A refusal ends a wallet's sync: wallet sync libraries do not retry.
 
 ## Browser origins
 

@@ -65,6 +65,7 @@ netlink-sys = "0.9"
 netlink-packet-core = "0.9"
 tokio-metrics = { version = "0.5.2", default-features = false }
 hyper.workspace = true
+tonic-reflection = "0.14"
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -77,6 +78,7 @@ zingod-nfs = { workspace = true, features = ["testing"] }
 zingod-grpc-snapshot = { workspace = true, features = ["testing"] }
 h2 = "0.4"
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+prost-types = "0.14"
 
 [lints.rust]
 unreachable_pub = "warn"

@@ -108,8 +108,10 @@ next block. The estimator version is 0.
 
 ## Deprecated and unsupported
 
-- `GetBlockRangeNullifiers` and `GetTaddressTxids` are deprecated and will be removed. Use
-  `GetBlockRange` with shielded `poolTypes`, and `GetTaddressTransactions`.
+- `GetBlockRangeNullifiers` is deprecated and will be removed. Use `GetBlockRange` with shielded
+  `poolTypes`.
+- `GetTaddressTxids` is deprecated by the protocol in favour of `GetTaddressTransactions` (same
+  request, same response). Zingod keeps serving it.
 - `GetBlockNullifiers` and `Ping` are not supported and return `UNIMPLEMENTED`.
 - Operators can disable individual indexes. Methods that depend on a disabled index return
   `UNIMPLEMENTED`. `/status` lists the methods each enabled index serves.

@@ -31,12 +31,12 @@ Where Zingod answers each method from: [zingod-grpc](https://github.com/zingolab
 `GetTreeState` is 1:1 with `GetBlockRange`, the highest-volume method after block fetch itself:
 a librustzcash wallet cannot complete a single sync batch without it.
 
-### Two deprecated methods, served until pepper-sync moves off them
+### Two deprecated methods pepper-sync still calls
 
-`GetBlockRangeNullifiers` and `GetTaddressTxids` are deprecated aliases, **marked TODO: REMOVE**
-at every site. pepper-sync calls both on every sync and treats any non-OK status as a fatal
-`SyncError`, so without them no pepper-sync wallet syncs against Zingod. They go when pepper-sync
-calls the replacements.
+`GetBlockRangeNullifiers` and `GetTaddressTxids` are deprecated aliases. pepper-sync calls both
+on every sync and treats any non-OK status as a fatal `SyncError`, so without them no pepper-sync
+wallet syncs against Zingod. `GetBlockRangeNullifiers` is **marked TODO: REMOVE** at every site
+and goes when pepper-sync calls its replacement; `GetTaddressTxids` stays.
 
 - `GetBlockRangeNullifiers` is superseded by `GetBlockRange` with shielded `poolTypes`, a
   superset. Its shape is not a `poolTypes` subset (it drops `chainMetadata` and sapling outputs,

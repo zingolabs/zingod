@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::metrics::{code_label, method_label};
 use crate::origin::OriginVerdict;
-use crate::service::Method;
+use crate::service::Rpc;
 
 pub(crate) const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -37,7 +37,7 @@ fn is_failure(code: Code) -> bool {
 }
 
 /// Stream close-out; a window's first failure logged with the message its client got
-pub(crate) fn finished(method: Option<Method>, code: Code, message: &str) {
+pub(crate) fn finished(rpc: Option<Rpc>, code: Code, message: &str) {
     REQUESTS.fetch_add(1, Ordering::Relaxed);
     if matches!(code, Code::Unavailable | Code::ResourceExhausted) {
         REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -45,7 +45,7 @@ pub(crate) fn finished(method: Option<Method>, code: Code, message: &str) {
     if is_failure(code) {
         FAILED.fetch_add(1, Ordering::Relaxed);
         if !FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
-            let (method, code) = (method_label(method), code_label(code));
+            let (method, code) = (method_label(rpc), code_label(code));
             error!(method, code, error = message, "Request failed");
         }
     }

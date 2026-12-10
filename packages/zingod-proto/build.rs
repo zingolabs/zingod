@@ -9,6 +9,9 @@ const SERVICE_PROTO: &str = "proto/service.proto";
 const ZEBRA_INDEXER_PROTO: &str = "proto/zebra_indexer.proto";
 const PROTOCOL_CHANGELOG: &str = "lightwallet-protocol/CHANGELOG.md";
 
+/// `service.proto` + its import, encoded (`crate::FILE_DESCRIPTOR_SET` includes it by this name)
+const DESCRIPTOR_SET: &str = "descriptor_set.bin";
+
 /// Service's compact-format types → `proto::compact_formats` (never generated twice)
 const COMPACT_FORMAT_TYPES: [&str; 6] = [
     "ChainMetadata",
@@ -61,6 +64,7 @@ fn main() -> io::Result<()> {
             configure()
                 .build_server(false)
                 .out_dir(module_dir("service")?)
+                .file_descriptor_set_path(module_dir("service")?.join(DESCRIPTOR_SET))
                 .bytes(".cash.z.wallet.sdk.rpc.RawTransaction.data")
                 .type_attribute(
                     ".cash.z.wallet.sdk.rpc.LightdInfo",

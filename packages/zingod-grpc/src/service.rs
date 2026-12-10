@@ -8,6 +8,7 @@
 //! - `Unavailable` (nothing served, no chain, no holder) = `UNAVAILABLE`, its message
 //! - a method whose index `RouteDeps::indexes` lacks = `UNIMPLEMENTED`, naming the index
 //! - an unknown path = `UNIMPLEMENTED`
+//! - [`Rpc`] = a path over both services answered here (+ server reflection, `reflection.rs`)
 
 use std::{
     num::NonZeroUsize,
@@ -28,6 +29,7 @@ use zingod_traffic::TrafficBalancer;
 
 use crate::deadline;
 use crate::read_pool::ReadPool;
+use crate::reflection::{self, Reflection};
 use crate::routes::{
     blocks, deprecated_nullifiers, info, mempool, transactions, transparent_address, tree_state,
 };
@@ -91,7 +93,7 @@ impl Method {
             GetLatestBlock => (One, None),
             GetBlock => (One, Some(CompactBlock)),
             GetBlockRange => (Stream, Some(CompactBlock)),
-            // TODO: REMOVE — deprecated alias of `GetBlockRange` (pepper-sync still calls it)
+            // TODO: REMOVE — deprecated alias of `GetBlockRange` (wallets still call it)
             GetBlockRangeNullifiers => (Stream, Some(CompactBlock)),
             GetTreeState => (One, Some(TreeState)),
             GetLatestTreeState => (One, Some(TreeState)),
@@ -103,7 +105,7 @@ impl Method {
             // index names the txs, a validator holds the bytes
             // (`book/src/contributors/architecture.md` §1)
             GetTaddressTransactions => (Stream, Some(TransparentAddress)),
-            // TODO: REMOVE — deprecated alias of `GetTaddressTransactions` (pepper-sync calls it)
+            // deprecated alias of `GetTaddressTransactions`, kept (wallets still call it)
             GetTaddressTxids => (Stream, Some(TransparentAddress)),
             // one random entry per attempt, watched until it spreads
             // (`book/src/contributors/architecture.md` §6)
@@ -127,18 +129,6 @@ impl Method {
         path.strip_prefix(SERVICE)?.parse().ok()
     }
 
-    /// Once per request, by the outermost layer (`HealthRoute`): every inner layer reads it back
-    pub(crate) fn resolve<B>(request: &mut Request<B>) {
-        if let Some(method) = Self::of(request.uri().path()) {
-            request.extensions_mut().insert(method);
-        }
-    }
-
-    /// What [`Self::resolve`] named (`None` = no such method)
-    pub(crate) fn of_request<B>(request: &Request<B>) -> Option<Self> {
-        request.extensions().get::<Self>().copied()
-    }
-
     /// Open until the served tip moves, idle between arrivals: no work slot, no latency to time
     pub(crate) fn is_subscription(self) -> bool {
         matches!(self, Self::GetMempoolStream)
@@ -147,6 +137,47 @@ impl Method {
     #[cfg(test)]
     pub(crate) fn path(self) -> String {
         format!("{SERVICE}{}", self.name())
+    }
+}
+
+/// What a request's path names, over every service this listener answers
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rpc {
+    Wallet(Method),
+    Reflection(reflection::Version),
+}
+
+impl Rpc {
+    fn of(path: &str) -> Option<Self> {
+        let wallet = Method::of(path).map(Self::Wallet);
+        wallet.or_else(|| reflection::Version::of(path).map(Self::Reflection))
+    }
+
+    /// Once per request, by the outermost layer (`HealthRoute`): every inner layer reads it back
+    pub(crate) fn resolve<B>(request: &mut Request<B>) {
+        if let Some(rpc) = Self::of(request.uri().path()) {
+            request.extensions_mut().insert(rpc);
+        }
+    }
+
+    /// What [`Self::resolve`] named (`None` = no such method)
+    pub(crate) fn of_request<B>(request: &Request<B>) -> Option<Self> {
+        request.extensions().get::<Self>().copied()
+    }
+
+    /// `method` metric label
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Wallet(method) => method.name(),
+            Self::Reflection(_) => reflection::METHOD,
+        }
+    }
+
+    pub(crate) fn reply(self) -> Reply {
+        match self {
+            Self::Wallet(method) => method.route().reply,
+            Self::Reflection(_) => Reply::Stream,
+        }
     }
 }
 
@@ -180,10 +211,11 @@ struct Wired<S: ChainDataSource, V> {
     routes: OnceLock<RouteDeps<S, V>>,
     tree_states: Arc<tree_state::Memos<V>>,
     reads: ReadPool,
+    reflection: Reflection,
 }
 
-/// Every `CompactTxStreamer` method, dispatched by path (the tower service each connection runs;
-/// [`Routing`] = its owner's handle on the same `Arc`)
+/// Every [`Rpc`], dispatched by path (the tower service each connection runs; [`Routing`] = its
+/// owner's handle on the same `Arc`)
 pub(crate) struct Dispatch<S: ChainDataSource, V>(Arc<Wired<S, V>>);
 
 impl<S: ChainDataSource, V> Clone for Dispatch<S, V> {
@@ -194,7 +226,8 @@ impl<S: ChainDataSource, V> Clone for Dispatch<S, V> {
 
 impl<S: ChainDataSource, V: PinnedView> Dispatch<S, V> {
     pub(crate) fn new(reads: ReadPool) -> Self {
-        Self(Arc::new(Wired { routes: OnceLock::new(), tree_states: Arc::default(), reads }))
+        let (routes, tree_states) = (OnceLock::new(), Arc::default());
+        Self(Arc::new(Wired { routes, tree_states, reads, reflection: Reflection::new() }))
     }
 
     pub(crate) fn routing(&self) -> Routing<S, V> {
@@ -223,17 +256,28 @@ impl<S: ChainDataSource, V> Routing<S, V> {
 
 impl<S: ChainDataSource, V: PinnedView> Wired<S, V> {
     /// One request's response: every refusal folded into its status here, nowhere else
-    async fn answer<B>(&self, method: Option<Method>, path: &str, body: B) -> Response<Body>
+    ///
+    /// - reflection answered routed or not (reads nothing a route provides)
+    async fn answer<B>(&self, rpc: Option<Rpc>, request: Request<B>) -> Response<Body>
     where
-        B: http_body::Body,
-        B::Error: std::fmt::Display,
+        B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: std::fmt::Display + Into<tower::BoxError>,
     {
+        let method = match rpc {
+            Some(Rpc::Reflection(version)) => {
+                return self.reflection.answer(version, request.map(Body::new)).await;
+            }
+            Some(Rpc::Wallet(method)) => Some(method),
+            None => None,
+        };
         let answered = match (self.routes.get(), method) {
             (None, _) => Err(Status::unavailable(STARTING)),
-            (Some(_), None) => Err(Status::unimplemented(format!("{path}: no such method"))),
+            (Some(_), None) => {
+                Err(Status::unimplemented(format!("{}: no such method", request.uri().path())))
+            }
             (Some(routes), Some(method)) => match method.route().index {
                 Some(index) if !routes.indexes.contains(&index) => Err(disabled(method, index)),
-                _ => self.handle(routes, method, body).await,
+                _ => self.handle(routes, method, request.into_body()).await,
             },
         };
         answered.unwrap_or_else(Status::into_http)
@@ -352,9 +396,8 @@ impl<S, V, ReqBody> tower::Service<Request<ReqBody>> for Dispatch<S, V>
 where
     S: ChainDataSource,
     V: PinnedView,
-    ReqBody: http_body::Body + Send + 'static,
-    ReqBody::Data: Send,
-    ReqBody::Error: std::fmt::Display,
+    ReqBody: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    ReqBody::Error: std::fmt::Display + Into<tower::BoxError>,
 {
     type Response = Response<Body>;
     type Error = std::convert::Infallible;
@@ -366,12 +409,9 @@ where
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
         let wired = Arc::clone(&self.0);
-        let path = request.uri().path().to_owned();
-        let method = Method::of_request(&request);
+        let rpc = Rpc::of_request(&request);
         let deadline = deadline::of(request.headers());
-        Box::pin(async move {
-            Ok(deadline::apply(deadline, wired.answer(method, &path, request.into_body())).await)
-        })
+        Box::pin(async move { Ok(deadline::apply(deadline, wired.answer(rpc, request)).await) })
     }
 }
 

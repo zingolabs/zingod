@@ -139,7 +139,7 @@ where
             return Box::pin(std::future::ready(Ok(response.map(Either::Left))));
         }
 
-        crate::service::Method::resolve(&mut request);
+        crate::service::Rpc::resolve(&mut request);
         let inner = self.inner.clone();
         Box::pin(async move { Ok(inner.oneshot(request).await?.map(Either::Right)) })
     }

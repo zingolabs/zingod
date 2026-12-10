@@ -174,7 +174,7 @@ impl FramedRoots {
     /// Roots `start` inclusive to `start + max` exclusive
     ///
     /// - `max == 0` = to the last root
-    /// - `start ≥ count` = none, any `u32` (pepper-sync resumes until an empty answer)
+    /// - `start ≥ count` = none, any `u32` (a wallet resumes until an empty answer)
     fn slice(&self, start: u32, max: u32) -> Bytes {
         let count = self.ends.len();
         let wide = |value: u32| usize::try_from(value).expect("u32 fits usize");
@@ -225,7 +225,7 @@ pub(crate) async fn get_tree_state<V: PinnedView>(
 /// `GetSubtreeRoots`: one slice of every root of the pool completed at or below the served tip
 ///
 /// - whole or refused before the first byte (iOS keeps a partial prefix)
-/// - `startIndex` past the end = empty `OK` (pepper-sync resumes until it sees one)
+/// - `startIndex` past the end = empty `OK` (a wallet resumes until it sees one)
 pub(crate) async fn get_subtree_roots<V: PinnedView>(
     tree_states: &TreeStateReads<V>,
     request: service::GetSubtreeRootsArg,
@@ -252,7 +252,7 @@ fn shielded_pool(protocol: i32) -> Result<ShieldedPool, Status> {
 /// Domain tree state → wire `TreeState`, framed (trees hex, hash in display order)
 ///
 /// - pool below its upgrade = `""` (zebra's `z_gettreestate` omits it, lightwalletd copies that)
-/// - from its upgrade on = its tree, `000000` while empty (pepper-sync rejects `""` there)
+/// - from its upgrade on = its tree, `000000` while empty (wallets reject `""` there)
 fn tree_state_message(state: &Treestate, params: zingod_nfs::ChainParams) -> Bytes {
     let activations = params.activations();
     let active = |pool| activations.get(pool).is_some_and(|from| from <= state.height);
@@ -303,7 +303,7 @@ mod tests {
     };
 
     /// - `start..start + max` of the pre-framed list = exactly those roots, one frame each
-    /// - Past the last root = empty (pepper-sync's probe), never a panic
+    /// - Past the last root = empty (a wallet's resume probe), never a panic
     #[test]
     fn a_root_request_is_one_slice_of_the_framed_list() {
         let roots: Vec<SubtreeRoot> = (0..5u8)
@@ -337,7 +337,7 @@ mod tests {
         }
     }
 
-    /// No subtree complete yet: each pool an empty `OK` stream, status in trailers (pepper-sync's
+    /// No subtree complete yet: each pool an empty `OK` stream, status in trailers (a wallet's
     /// resume probe); start / max slicing = `a_root_request_is_one_slice_of_the_framed_list`
     #[tokio::test]
     async fn subtree_roots_before_any_completes_are_empty_per_pool_and_refuse_an_unknown_one() {
@@ -379,7 +379,7 @@ mod tests {
     }
 
     /// Z#1622: each pool `""` below its upgrade, its tree from it on (`000000` while empty:
-    /// pepper-sync rejects `""` there); below Sapling never an error (Android asks Sapling − 1)
+    /// wallets reject `""` there); below Sapling never an error (Android asks Sapling − 1)
     #[tokio::test]
     async fn get_tree_state_by_height_follows_the_activation_schedule_and_latest_is_the_tip() {
         use tower::Service as _;
