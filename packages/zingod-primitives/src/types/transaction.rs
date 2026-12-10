@@ -8,6 +8,8 @@ use super::{CompactCiphertext, EphemeralKey, NoteCommitment, Nullifier};
 /// - `txid`: pre-v5 = SHA-256d of the bytes, v5+ = ZIP-244 id
 /// - No position (slot = [`Block::transactions`](super::Block::transactions) order, mempool: none)
 /// - `ironwood` = Orchard-shaped, own field (own tree, value balance, compact-block filter)
+/// - `zip233_delta` = v7 `mValuePoolDeltas[6]` (ZIP 233: ≤ 0 = removed from circulation, 0
+///   before v7), same sign as a pool's value balance
 #[derive(Debug, Clone)]
 pub struct Transaction {
     pub txid: TxId,
@@ -16,6 +18,7 @@ pub struct Transaction {
     pub sapling: SaplingData,
     pub orchard: OrchardData,
     pub ironwood: OrchardData,
+    pub zip233_delta: ZatBalance,
 }
 
 impl Transaction {
@@ -79,7 +82,8 @@ impl Transaction {
     }
 }
 
-/// - `coinbase`: its one input (null prevout, protocol.pdf §3.11) elided from `inputs`
+/// - `coinbase`: no `inputs` (v1–v6: its one null-prevout input elided, protocol.pdf §3.11;
+///   v7: has none, ZIP 248)
 /// - `inputs`: each = the outpoint it spends
 #[derive(Debug, Clone, Default)]
 pub struct TransparentData {

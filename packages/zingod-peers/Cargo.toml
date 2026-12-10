@@ -16,7 +16,6 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tower = { version = "0.4.13", features = ["buffer", "util"] }
 tracing.workspace = true
 zingod-primitives.workspace = true
-zcash_primitives.workspace = true
 zcash_protocol.workspace = true
 zebra-chain.workspace = true
 zebra-network.workspace = true

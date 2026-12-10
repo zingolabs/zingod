@@ -27,7 +27,9 @@ pub enum FeeError {
 impl Transaction {
     /// Value left in the transparent pool (protocol.pdf §3.4), `spent` = Σ its prevouts' values
     ///
-    /// - Σ transparent inputs − Σ transparent outputs + each shielded pool's value balance
+    /// - Σ transparent inputs − Σ transparent outputs + each shielded pool's value balance + the
+    ///   ZIP 233 delta
+    /// - v7: = −`mValuePoolDeltas[fee]`, its deltas sum to 0 (ZIP 248 "Cross-bundle rules")
     pub fn fee(&self, spent: Zatoshis) -> Result<Fee, FeeError> {
         if self.transparent.coinbase {
             return Ok(Fee::Coinbase);
@@ -38,16 +40,16 @@ impl Transaction {
         Ok(Fee::Paid(Zatoshis::from_u64(remaining).map_err(|_| FeeError::Overflow)?))
     }
 
-    /// `spent` − Σ outputs + each pool's value balance, negative = overspent (`None`: outputs past
-    /// the supply)
+    /// `spent` − Σ outputs + each pool's value balance + the ZIP 233 delta, negative = overspent
+    /// (`None`: outputs past the supply)
     pub fn value_left(&self, spent: Zatoshis) -> Option<i64> {
         let outputs = self.transparent.outputs.iter().map(|out| out.value);
         let paid = outputs.sum::<Option<Zatoshis>>()?;
         let signed = |zats: Zatoshis| i64::from(ZatBalance::from(zats));
         let shielded = ShieldedPool::ALL.map(|pool| i64::from(self.value_balance(pool)));
-        // every term within ±MAX_MONEY (ZIP 209) → Σ of six fits i64
+        // every term within ±MAX_MONEY (ZIP 209) → Σ of seven fits i64
         let pools = i64::from(self.sprout.value_balance) + shielded.iter().sum::<i64>();
-        Some(signed(spent) - signed(paid) + pools)
+        Some(signed(spent) - signed(paid) + pools + i64::from(self.zip233_delta))
     }
 }
 
@@ -80,14 +82,14 @@ mod tests {
     use zcash_protocol::TxId;
     use zcash_transparent::address::Script;
 
-    /// Σ prevouts − Σ outputs + each pool's value balance (sprout, sapling, orchard, ironwood =
-    /// 1, 10, 100, 1 000: a dropped or flipped term shows in its own digit)
+    /// Σ prevouts − Σ outputs + each value pool delta (sprout, sapling, orchard, ironwood,
+    /// ZIP 233 = 1, 10, 100, 1 000, 10 000: a dropped or flipped term shows in its own digit)
     ///
     /// - coinbase pays none
     /// - below 0 = `Negative`, past the supply = `Overflow`
     #[test]
     fn a_fee_is_what_inputs_and_pools_leave_and_never_below_zero_or_past_the_supply() {
-        let tx = |coinbase: bool, outputs: &[u64], pools: [i64; 4]| {
+        let tx = |coinbase: bool, outputs: &[u64], pools: [i64; 5]| {
             let output = |value: u64| TransparentOutput {
                 value: Zatoshis::from_u64(value).expect("in supply"),
                 script: Script::default(),
@@ -104,18 +106,21 @@ mod tests {
                 sapling: SaplingData { value_balance: signed(pools[1]), ..Default::default() },
                 orchard: OrchardData { value_balance: signed(pools[2]), ..Default::default() },
                 ironwood: OrchardData { value_balance: signed(pools[3]), ..Default::default() },
+                zip233_delta: signed(pools[4]),
             }
         };
         let paid = |n: u64| Ok(Fee::Paid(Zatoshis::from_u64(n).expect("in supply")));
         let supply = MAX_MONEY;
-        let rows: [(&str, Transaction, u64, Result<Fee, FeeError>); 7] = [
-            ("transparent only", tx(false, &[6_000, 3_000], [0; 4]), 10_000, paid(1_000)),
-            ("every pool adds", tx(false, &[9_000], [1, 10, 100, 1_000]), 10_000, paid(2_111)),
-            ("a pool takes", tx(false, &[9_000], [0, -500, 0, 0]), 10_000, paid(500)),
-            ("pays exactly in", tx(false, &[10_000], [0; 4]), 10_000, paid(0)),
-            ("pays more", tx(false, &[10_001], [0; 4]), 10_000, Err(FeeError::Negative)),
-            ("coinbase", tx(true, &[50_000], [0; 4]), 0, Ok(Fee::Coinbase)),
-            ("past the supply", tx(false, &[], [1, 0, 0, 0]), supply, Err(FeeError::Overflow)),
+        let every = [1, 10, 100, 1_000, 10_000];
+        let rows: [(&str, Transaction, u64, Result<Fee, FeeError>); 8] = [
+            ("transparent only", tx(false, &[6_000, 3_000], [0; 5]), 10_000, paid(1_000)),
+            ("every delta adds", tx(false, &[9_000], every), 10_000, paid(12_111)),
+            ("a pool takes", tx(false, &[9_000], [0, -500, 0, 0, 0]), 10_000, paid(500)),
+            ("zip 233 removes", tx(false, &[9_000], [0, 0, 0, 0, -300]), 10_000, paid(700)),
+            ("pays exactly in", tx(false, &[10_000], [0; 5]), 10_000, paid(0)),
+            ("pays more", tx(false, &[10_001], [0; 5]), 10_000, Err(FeeError::Negative)),
+            ("coinbase", tx(true, &[50_000], [0; 5]), 0, Ok(Fee::Coinbase)),
+            ("past the supply", tx(false, &[], [1, 0, 0, 0, 0]), supply, Err(FeeError::Overflow)),
         ];
         for (row, tx, spent, expected) in rows {
             let spent = Zatoshis::from_u64(spent).expect("in supply");

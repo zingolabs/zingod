@@ -16,12 +16,13 @@ use std::time::Duration;
 use futures::FutureExt;
 use serde_json::{json, Value};
 use zcash_encoding::CompactSize;
-use zcash_primitives::transaction::{CompressedTransaction, CompressedTransactionData, TxVersion};
-use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters, UPGRADES_IN_ORDER};
+use zcash_primitives::transaction::bytes::{
+    LegacyTransactionBodyBytes, LegacyTransparentBundleBytes, LegacyTransparentInputBytes,
+    TransactionBodyBytes, TransactionBytes, TransparentScriptBytes, V5TransactionBodyBytes,
+    V6TransactionBodyBytes,
+};
+use zcash_protocol::consensus::{BlockHeight, Parameters, UPGRADES_IN_ORDER};
 use zcash_protocol::{BlockHash, TxId};
-use zcash_script::script::Code;
-use zcash_transparent::address::Script;
-use zcash_transparent::bundle::{Bundle as TransparentBundle, TxIn};
 use zingod_primitives::types::{Block, BlockRef, HeaderBytes};
 
 use super::{encode_header, mint, raw_transaction, Ledger, MockChain, Refused, Unmined};
@@ -127,7 +128,7 @@ fn getblock(node: &mut Node, params: &[Value]) -> Reply {
 
 /// `getrawtransaction <txid> 0 | 1`: its mempool first, then its best chain (`1` = `{hex, height}`)
 fn getrawtransaction(node: &mut Node, params: &[Value]) -> Reply {
-    let txid = params.first().and_then(Value::as_str).and_then(TxId::from_hex);
+    let txid = params.first().and_then(Value::as_str).and_then(|hex| TxId::from_hex(hex).ok());
     let txid = txid.ok_or_else(|| invalid("a txid"))?;
     let verbose = params.get(1).and_then(Value::as_u64) == Some(1);
     let not_found = || (-5, "No such mempool or main chain transaction".to_owned());
@@ -482,7 +483,7 @@ impl Followed {
         if let Ok(height) = param.parse::<u64>() {
             return self.at(height).ok_or_else(|| (-8, "Block not found".to_owned()));
         }
-        let hash = BlockHash::from_hex(param).ok_or_else(|| invalid("a block hash"))?;
+        let hash = BlockHash::from_hex(param).map_err(|_| invalid("a block hash"))?;
         let held = self.best.iter().find(|held| held.hash() == hash);
         held.ok_or_else(|| (-5, "Block not found".to_owned()))
     }
@@ -587,42 +588,55 @@ impl Lie {
 
 /// `coinbase` rewritten to claim `height` (BIP 34 push swapped, the rest of its script kept)
 fn coinbase_at(coinbase: &[u8], height: u32) -> Vec<u8> {
-    let tx = CompressedTransaction::read(coinbase, BranchId::Sprout).expect("a coinbase");
-    let data = tx.into_data();
-    let transparent = data.transparent_bundle().expect("a coinbase input");
-    let input = &transparent.vin[0];
-    let script = &input.script_sig().0 .0;
-    // `mint::bip34`: a 1..=4-byte push, else one opcode (`OP_0`, `OP_1`..`OP_16`)
-    let push = usize::from(script[0]);
-    let rest = if (1..=4).contains(&push) { &script[1 + push..] } else { &script[1..] };
-    let script = [mint::bip34(height), rest.to_vec()].concat();
-    let vin =
-        vec![TxIn::from_parts(input.prevout().clone(), Script(Code(script)), input.sequence())];
-    let transparent =
-        Some(TransparentBundle { vin, vout: transparent.vout.clone(), ..transparent.clone() });
-    let rewritten = match data.version() {
-        TxVersion::V6 => CompressedTransactionData::from_parts_v6(
-            data.consensus_branch_id(),
-            data.lock_time(),
-            data.expiry_height(),
-            transparent,
-            data.sapling_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-            data.ironwood_bundle().cloned(),
-        ),
-        version => CompressedTransactionData::from_parts(
-            version,
-            data.consensus_branch_id(),
-            data.lock_time(),
-            data.expiry_height(),
-            transparent,
-            data.sprout_bundle().cloned(),
-            data.sapling_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-        ),
+    let tx = TransactionBytes::read(coinbase).expect("a coinbase");
+    let claiming = |transparent: &LegacyTransparentBundleBytes| {
+        let input = &transparent.inputs()[0];
+        let script = input.script_sig().as_bytes();
+        // `mint::bip34`: a 1..=4-byte push, else one opcode (`OP_0`, `OP_1`..`OP_16`)
+        let push = usize::from(script[0]);
+        let rest = if (1..=4).contains(&push) { &script[1 + push..] } else { &script[1..] };
+        let script = TransparentScriptBytes::from_bytes([&mint::bip34(height), rest].concat());
+        let input =
+            LegacyTransparentInputBytes::from_parts(*input.prevout(), script, input.sequence());
+        LegacyTransparentBundleBytes::from_parts(vec![input], transparent.outputs().to_vec())
     };
+    let body = match tx.body() {
+        TransactionBodyBytes::Legacy(body) => {
+            let body = LegacyTransactionBodyBytes::from_parts(
+                claiming(body.transparent()),
+                body.sapling().cloned(),
+                body.sprout().cloned(),
+                body.sapling_binding_sig().copied(),
+            );
+            TransactionBodyBytes::Legacy(body.expect("its own binding sig"))
+        }
+        TransactionBodyBytes::V5(body) => {
+            TransactionBodyBytes::V5(V5TransactionBodyBytes::from_parts(
+                claiming(body.transparent()),
+                body.sapling().cloned(),
+                body.orchard().cloned(),
+            ))
+        }
+        TransactionBodyBytes::V6(body) => {
+            TransactionBodyBytes::V6(V6TransactionBodyBytes::from_parts(
+                claiming(body.transparent()),
+                body.sapling().cloned(),
+                body.orchard().cloned(),
+                body.ironwood().cloned(),
+            ))
+        }
+        TransactionBodyBytes::V7(_) => unreachable!("mint.rs writes v1–v6"),
+    };
+    let rewritten = TransactionBytes::from_parts(
+        tx.version(),
+        tx.raw_consensus_branch_id(),
+        tx.lock_time(),
+        tx.expiry_height(),
+        body,
+    );
     let mut raw = Vec::new();
-    rewritten.freeze().expect("hashes").write(&mut raw).expect("a Vec takes every write");
+    let rewritten = rewritten.expect("its own header over the same body shape");
+    rewritten.write(&mut raw).expect("a Vec takes every write");
     raw
 }
 
