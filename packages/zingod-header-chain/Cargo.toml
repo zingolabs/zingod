@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Validated Header tree: the most-work tip above a trusted anchor"
 
 [dependencies]
-equihash = "0.3"
+equihash = "0.3.1"
 imbl.workspace = true
 thiserror.workspace = true
 zingod-primitives.workspace = true

@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
-zcash_encoding = "0.5"
+zcash_encoding.workspace = true
 zcash_primitives.workspace = true
 zcash_protocol.workspace = true
 zingod-proto.workspace = true
