@@ -213,7 +213,8 @@ impl PeerNetwork {
     /// Each asked transaction's bytes, in `ids` order (`None` = not supplied)
     ///
     /// - bytes hashing to an id not asked for → dropped, sender scored
-    /// - unsolicited tx ends zebra's request: later ones in that reply lost too (`None`, re-asked)
+    /// - tx not asked for mid-reply: zebra skips it + waits on (asked tx or `notfound` never sent
+    ///   = unanswered at the timeout, the reply's other txs lost with it, re-asked)
     pub async fn transactions_by_id(
         &self,
         ids: &[PeerTxId],
@@ -244,7 +245,7 @@ impl PeerNetwork {
 
     /// Inventory request (`None` = nothing asked for supplied)
     ///
-    /// - zebra ends one in `SharedPeerError` (`notfound` or an unsolicited reply first:
+    /// - zebra ends one in `SharedPeerError` (`notfound` for all of it, or its own request timeout:
     ///   `peer/connection.rs`), not a `Missing` list
     /// - any other error = failed
     async fn inventory(&self, request: Request) -> Result<Option<Response>, PeerError> {

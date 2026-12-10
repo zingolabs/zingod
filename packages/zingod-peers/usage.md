@@ -20,9 +20,8 @@ let txid = peers.push(&raw).await?;                                      // the 
 ## Dependency
 
 zebra-network and zebra-chain come from the `elicbarbieri/zebra` fork (zebra main on
-the same librustzcash, orchard and sapling-crypto forks the workspace patches, plus
-`init`'s advertised services and `Request::MempoolTransactionIdsFrom`), pinned by rev in
-the root `Cargo.toml`. zebra-network is built on tower 0.4, so this crate uses tower 0.4
+the same librustzcash fork the workspace patches, plus `init`'s advertised services and
+`Request::MempoolTransactionIdsFrom`), pinned by rev in the root `Cargo.toml`. zebra-network is built on tower 0.4, so this crate uses tower 0.4
 for its peer set (`tower::buffer::Buffer`); nothing tower-typed is public.
 
 zebra-network's codec parses in `block_in_place`: `PeerNetwork` needs a
@@ -70,16 +69,20 @@ several.
 - A block or transaction whose recomputed id was not asked for is dropped and its
   sender scored through zebra's misbehaviour channel (its address book bans past the
   threshold).
-- A peer that supplies nothing asked for ends zebra's request in `SharedPeerError`
-  (`notfound`, or an unsolicited reply arriving first: zebra's `peer/connection.rs`).
-  These methods read that as an answer, every item `None`, not a failure. An
-  unsolicited transaction also ends a reply partway: items after it come back `None`
-  and are asked again later.
+- A peer that answers `notfound` for everything asked ends zebra's request in
+  `SharedPeerError` (zebra's `peer/connection.rs`). These methods read that as an answer,
+  every item `None`, not a failure.
+- A block or transaction that was not asked for, arriving in place of a reply, is skipped
+  by zebra, which keeps waiting for what was asked. A peer that then sends neither that
+  nor a `notfound` leaves the request unanswered until a timeout: `PeerError::Timeout`
+  after `request_timeout`, or every item `None` when zebra's own 20 s limit fires first.
+  Whatever else that reply carried is lost with it and asked again later.
 - `PeerError::Timeout` / `Network` = the request failed (no ready peer, a transport
   error). zebra-network answering with a `Response` variant other than the one its handler
   for that request yields = a panic (its contract breached, never a peer's doing).
-- `push(raw)`: parses `raw` (zebra's parse-time checks and point rules; `PushError::Wire`
-  otherwise, nothing sent), then zebra relays it as zebrad relays its own: to ⌈ready/3⌉
+- `push(raw)`: parses `raw` with zebra's parse-time checks, then decompresses it for the
+  point rules zebra's parse leaves unchecked (`PushError::Wire` otherwise, nothing sent:
+  a peer's codec fails a `tx` with a bad point), then zebra relays it as zebrad relays its own: to ⌈ready/3⌉
   random ready peers (all of them on regtest), over the peer set's existing connections
   ([why, and what a relay proves](../../book/src/contributors/architecture.md#6-submission)).
   `PushError::Peers` = no ready peer within `request_timeout`.
@@ -113,5 +116,6 @@ message counts.
 - Loopback, no DNS: a scripted zebra-network regtest node (a full `init`: the peer set refuses
   isolated connections as outbound peers) serves real mainnet blocks 1–3 and three
   transactions, lying for one of them. Headers, blocks and pushes arrive byte-identical, the lie
-  never labels the asked id, and announcements arrive attributed to their sender.
+  never labels the asked id and leaves its request unanswered, and announcements arrive attributed to their sender.
 - Real mainnet blocks 1 and 1,687,107 round-trip through every wire conversion.
+- A mainnet Sapling transaction with one point overwritten is refused before any push.

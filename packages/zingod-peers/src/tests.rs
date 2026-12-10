@@ -64,10 +64,10 @@ where
 }
 
 /// Zingod's peer set seeded with `fake` alone, back once `fake` is live (handshaken)
-async fn zingod_peered_with(fake: SocketAddr) -> PeerNetwork {
+async fn zingod_peered_with(fake: SocketAddr, request_timeout: Duration) -> PeerNetwork {
     let mut config = PeerConfig::new(NetworkType::Regtest);
     config.initial_peers = vec![fake.to_string()];
-    config.request_timeout = Duration::from_secs(10);
+    config.request_timeout = request_timeout;
     let peers = PeerNetwork::start(config).await;
     within("the fake node handshaken (live)", async {
         while !peers.live().contains(&fake) {
@@ -116,7 +116,7 @@ async fn zingod_is_admitted_advertising_no_services_and_reads_headers_and_blocks
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, _fake_peers, fake_book, _) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(10)).await;
 
     let seen: Vec<_> = {
         let book = fake_book.lock().expect("fake address book");
@@ -157,7 +157,7 @@ async fn a_peers_mempool_is_its_own_listing_and_a_peer_not_in_the_set_is_a_failu
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, _fake_peers, _, _) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(10)).await;
 
     let listed: HashSet<PeerTxId> =
         peers.mempool_of(fake).await.expect("its mempool").into_iter().collect();
@@ -171,9 +171,11 @@ async fn a_peers_mempool_is_its_own_listing_and_a_peer_not_in_the_set_is_a_failu
     );
 }
 
-/// Fake: B's bytes for an ask of A
+/// Fake: B's bytes for an ask of A, never A nor a `notfound`
+///
+/// - zebra skips the B it did not ask for and waits on for A: unanswered at the timeout (2 s here)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lying_peers_answer_never_labels_the_asked_id_and_is_an_answer_not_a_failure() {
+async fn a_lying_peers_answer_never_labels_the_asked_id_and_leaves_the_request_unanswered() {
     let raws = [1, 2, 3].map(|lock_time| raw_transaction(lock_time, 0).1);
     let txs: Vec<UnminedTx> =
         raws.iter().map(|raw| wire::unmined_tx(raw).expect("real tx")).collect();
@@ -199,18 +201,20 @@ async fn a_lying_peers_answer_never_labels_the_asked_id_and_is_an_answer_not_a_f
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, _fake_peers, _, _) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(2)).await;
 
     let (id_a, id_c) = (wire::peer_tx_id(a.id), wire::peer_tx_id(c.id));
-    let lied = peers.transactions_by_id(&[id_a]).await.expect("an answer, not a failure");
-    assert_eq!(lied, [(id_a, None)], "A asked, B's bytes sent: A unsupplied");
     let honest = peers.transactions_by_id(&[id_c]).await.expect("an answer");
     assert_eq!(honest, [(id_c, Some(raws[2].clone()))], "C asked, C's bytes sent");
-    // zebra ends the reply at the unsolicited B: C rides it only if it came first
-    let both = peers.transactions_by_id(&[id_a, id_c]).await.expect("an answer, not a failure");
-    assert_eq!(both[0], (id_a, None), "A and C asked together: A unsupplied");
-    let c_honest = both[1].1.as_ref().is_none_or(|raw| *raw == raws[2]);
-    assert!(c_honest, "A and C asked together: C = its own bytes or unsupplied: {both:?}");
+    let lied = peers.transactions_by_id(&[id_a]).await;
+    let unanswered = matches!(lied, Err(PeerError::Timeout(_)));
+    assert!(unanswered, "A asked, B's bytes sent: no bytes labelled A, unanswered: {lied:?}");
+    // zebra returns a partial reply only on `notfound`: C's bytes wait on A, lost with it
+    let both = peers.transactions_by_id(&[id_a, id_c]).await;
+    let unanswered = matches!(both, Err(PeerError::Timeout(_)));
+    assert!(unanswered, "A and C asked together: unanswered, C re-asked later: {both:?}");
+    let honest = peers.transactions_by_id(&[id_c]).await.expect("an answer");
+    assert_eq!(honest, [(id_c, Some(raws[2].clone()))], "C asked after the lies: still served");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -224,7 +228,7 @@ async fn a_block_inv_arrives_attributed_to_its_sender_and_a_transaction_inv_is_i
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, mut fake_peers, _, mut fake_advertiser) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(10)).await;
     let mut announcements = peers.announcements();
 
     let tx = wire::unmined_tx(&raw_transaction(1, 0).1).expect("real tx");
@@ -272,7 +276,7 @@ async fn only_answered_requests_are_timed_and_zebras_local_refusals_count_as_fai
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, _fake_peers, _, _) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(10)).await;
 
     let block_1 = wire::block_hash(blocks[0].hash());
     peers.find_headers(&[block_1]).await.expect("answered");
@@ -314,7 +318,7 @@ async fn a_push_reaches_a_connected_peer_byte_identical_and_malformed_bytes_neve
         std::future::ready(Ok::<_, BoxError>(response))
     });
     let (fake, _fake_peers, _, _) = fake_node(inbound).await;
-    let peers = zingod_peered_with(fake).await;
+    let peers = zingod_peered_with(fake, Duration::from_secs(10)).await;
     let (expected_txid, raw) = raw_transaction(42, 0);
 
     let malformed = peers.push(&raw[..raw.len() - 1]).await;
