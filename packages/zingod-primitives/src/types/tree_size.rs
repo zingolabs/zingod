@@ -108,6 +108,7 @@ mod tests {
                 actions: vec![action.clone(); *ironwood],
                 ..Default::default()
             },
+            zip233_delta: Default::default(),
         };
         let header = DecodedHeader {
             hash: BlockHash([0; 32]),

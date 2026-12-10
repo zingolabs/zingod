@@ -126,6 +126,7 @@ mod tests {
             sapling: SaplingData::default(),
             orchard: OrchardData::default(),
             ironwood: OrchardData::default(),
+            zip233_delta: Default::default(),
         }
     }
 
@@ -209,6 +210,7 @@ mod tests {
             sapling: SaplingData { outputs: Vec::with_capacity(4), ..SaplingData::default() },
             orchard: OrchardData { actions: vec![action.clone(); 3], ..OrchardData::default() },
             ironwood: OrchardData { actions: vec![action], ..OrchardData::default() },
+            zip233_delta: Default::default(),
         };
         let block = Block::new(header(0, 0x10, 0), vec![tx]);
 

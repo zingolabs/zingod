@@ -126,7 +126,7 @@ fn each_transaction_is_written_in_its_heights_format() {
     let upgrades = LocalNetwork::from_activation_heights(|upgrade| match upgrade {
         NetworkUpgrade::Overwinter => Some(h(1)),
         NetworkUpgrade::Sapling => Some(h(2)),
-        NetworkUpgrade::Nu7 => None,
+        NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
         NetworkUpgrade::Nu6_3 => Some(h(4)),
         _ => Some(h(3)),
     });
@@ -142,10 +142,8 @@ fn each_transaction_is_written_in_its_heights_format() {
 
     let format = |at: BlockRef, slot: usize| {
         let bytes = chain.tx_bytes(chain.tx(at, slot).txid).expect("minted");
-        let tx =
-            CompressedTransaction::read(bytes, BranchId::Sprout).expect("librustzcash reads it");
-        let embeds = matches!(tx.version(), TxVersion::V5 | TxVersion::V6);
-        Format { version: tx.version(), embedded_branch: embeds.then(|| tx.consensus_branch_id()) }
+        let tx = CompressedTransaction::read(bytes).expect("librustzcash reads it");
+        Format { version: tx.version(), embedded_branch: tx.consensus_branch_id() }
     };
 
     #[rustfmt::skip]
@@ -277,7 +275,7 @@ fn the_ledger_refuses_what_no_real_chain_holds() {
     let all = all_at(h(1));
     let nothing_before: fn(&mut MockChain, &OutPoint) = |_, _| {};
     let orchard_late = LocalNetwork::from_activation_heights(|upgrade| match upgrade {
-        NetworkUpgrade::Nu7 => None,
+        NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => None,
         NetworkUpgrade::Nu5 | NetworkUpgrade::Nu6 | NetworkUpgrade::Nu6_1 => Some(h(3)),
         NetworkUpgrade::Nu6_2 | NetworkUpgrade::Nu6_3 => Some(h(3)),
         _ => Some(h(1)),

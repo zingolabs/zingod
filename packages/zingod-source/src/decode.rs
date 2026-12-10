@@ -1,16 +1,26 @@
 //! Consensus bytes → domain types: `getblock <h> 0` blocks and standalone mempool transactions
 //!
-//! - librustzcash's lazy readers (`CompressedTransaction`): txid for every version, curve points
+//! - librustzcash's byte tier (`CompressedTransaction`): txid for every version, curve points
 //!   left compressed (nothing here needs them decompressed)
 //! - wire boundary: malformed input → typed `DecodeError`, never a panic
+//! - byte tier checks structure only: every amount is range-checked here
 
 use std::io;
 use std::ops::Range;
 
 use zcash_encoding::CompactSize;
-use zcash_primitives::transaction::{CompressedTransaction, TxVersion};
+use zcash_primitives::transaction::bytes::{
+    BundleType, BundleVariant, LegacyTransparentBundleBytes, OrchardActionBytes,
+    OrchardBundleBytes, SaplingBundleBytes, SaplingOutputBytes, SaplingSpendBytes,
+    SproutBundleBytes, TransactionBodyBytes, TransparentOutPointBytes, TransparentOutputBytes,
+    V7OrchardBundleBytes, V7TransactionBodyBytes,
+};
+use zcash_primitives::transaction::CompressedTransaction;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
-use zcash_protocol::{value::ZatBalance, BlockHash, TxId};
+use zcash_protocol::value::{ZatBalance, Zatoshis};
+use zcash_protocol::{BlockHash, TxId};
+use zcash_transparent::address::Script;
+use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::{
     Block, BlockRef, CompactCiphertext, CompactDifficulty, CompactDifficultyError, DecodedHeader,
     EphemeralKey, HeaderBytes, HeaderError, NoteCommitment, Nullifier, OrchardAction, OrchardData,
@@ -19,8 +29,6 @@ use zingod_primitives::types::{
 };
 
 use crate::{FailureMode, NonDomainError, QueryError};
-
-type OrchardBytes = orchard::BundleBytes<orchard::bundle::Authorized, ZatBalance>;
 
 /// Bytes that do not decode into a domain block or transaction (one variant per rejection)
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +53,21 @@ pub enum DecodeError {
     Difficulty(#[from] CompactDifficultyError),
     #[error("expiry height {0} above ZIP-203's 499999999")]
     ExpiryHeight(u32),
+    #[error("transparent output value {0} outside the money supply")]
+    OutputValue(i64),
+    #[error("value balance {0} outside the money supply")]
+    ValueBalance(i64),
+    #[error("v7 coinbase transaction spends {0} transparent inputs")]
+    CoinbaseInputs(usize),
+    #[error(
+        "v7 value pool delta for bundle ({bundle_type}, {variant}), outside ZIP 248's registry"
+    )]
+    UnregisteredBundle { bundle_type: u64, variant: u64 },
+    #[error(
+        "{inputs} post-quantum transparent inputs and {outputs} outputs (ZIP 273): no index \
+         represents them"
+    )]
+    PostQuantumTransparent { inputs: usize, outputs: usize },
 }
 
 /// ZIP-203: `nExpiryHeight` ≤ this, or the transaction is invalid on its own
@@ -75,7 +98,7 @@ pub(crate) fn decode_block_with_spans(
     reject_trailing(rest)?;
 
     let coinbase = transactions.first().ok_or(DecodeError::NoTransactions)?;
-    if !coinbase.transparent_bundle().is_some_and(|bundle| bundle.is_coinbase()) {
+    if !is_coinbase(coinbase) {
         return Err(DecodeError::NoCoinbase);
     }
     let header = block_header(&header, coinbase)?;
@@ -106,8 +129,6 @@ pub fn decode_prepared(raw: &[u8]) -> Result<(Prepared, Transaction), DecodeErro
 }
 
 fn prepared(tx: &CompressedTransaction) -> Result<Prepared, DecodeError> {
-    let embeds_branch =
-        !matches!(tx.version(), TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4);
     let expiry = u32::from(tx.expiry_height());
     if expiry > MAX_EXPIRY_HEIGHT {
         return Err(DecodeError::ExpiryHeight(expiry));
@@ -115,7 +136,7 @@ fn prepared(tx: &CompressedTransaction) -> Result<Prepared, DecodeError> {
     Ok(Prepared {
         txid: tx.txid(),
         expiry_height: (expiry != 0).then(|| BlockHeight::from(expiry)),
-        branch: embeds_branch.then(|| tx.consensus_branch_id()),
+        branch: tx.consensus_branch_id(),
     })
 }
 
@@ -132,10 +153,12 @@ where
     decode_block(raw).map_err(|e| NonDomainError::from_cause(FailureMode::Parse, e).into())
 }
 
-/// - Branch id = read from the tx itself for v5+
-/// - v1–v4 only store it (txid = hash of the bytes)
+/// - v5+ branch id unknown to this build = refused (byte tier keeps it raw)
+/// - v7 bundle without a byte codec = refused by `read` (its txid needs that bundle's digest)
 fn read_transaction(rest: &mut &[u8]) -> io::Result<CompressedTransaction> {
-    CompressedTransaction::read(rest, BranchId::Sprout)
+    let tx = CompressedTransaction::read(rest)?;
+    tx.try_consensus_branch_id()?;
+    Ok(tx)
 }
 
 /// `raw` = exactly one transaction
@@ -174,21 +197,49 @@ fn block_header(
 }
 
 /// - Genesis = height 0 (its coinbase predates BIP 34)
-/// - Every later block's coinbase opens with its height
+/// - Every later block's coinbase states its height
 fn block_height(
     raw: &HeaderBytes<'_>,
     coinbase: &CompressedTransaction,
 ) -> Result<BlockHeight, DecodeError> {
-    let height = if raw.prev_hash() == BlockHash([0; 32]) {
-        0
-    } else {
-        coinbase
-            .transparent_bundle()
-            .and_then(|bundle| bundle.vin.first())
-            .and_then(|input| bip34_height(&input.script_sig().0 .0))
-            .ok_or(DecodeError::NoCoinbaseHeight)?
-    };
-    Ok(BlockHeight::from(height))
+    if raw.prev_hash() == BlockHash([0; 32]) {
+        return Ok(BlockHeight::from(0));
+    }
+    coinbase_height(coinbase).ok_or(DecodeError::NoCoinbaseHeight)
+}
+
+/// v1–v6 transparent bundle (v7 = `None`: its transparent data = an effect bundle)
+fn legacy_transparent(body: &TransactionBodyBytes) -> Option<&LegacyTransparentBundleBytes> {
+    match body {
+        TransactionBodyBytes::Legacy(body) => Some(body.transparent()),
+        TransactionBodyBytes::V5(body) => Some(body.transparent()),
+        TransactionBodyBytes::V6(body) => Some(body.transparent()),
+        TransactionBodyBytes::V7(_) => None,
+    }
+}
+
+/// zcashd `CTransaction::IsCoinBase`: exactly one input, its prevout null
+fn spends_only_the_null_prevout(bundle: &LegacyTransparentBundleBytes) -> bool {
+    matches!(bundle.inputs(), [input] if outpoint(input.prevout()) == OutPoint::NULL)
+}
+
+/// v7 = has a coinbase bundle, never a null prevout (ZIP 248 "Coinbase identification")
+fn is_coinbase(tx: &CompressedTransaction) -> bool {
+    match tx.body() {
+        TransactionBodyBytes::V7(body) => body.coinbase().is_some(),
+        body => legacy_transparent(body).is_some_and(spends_only_the_null_prevout),
+    }
+}
+
+/// v7 = the coinbase bundle's `blockHeight`, earlier = BIP 34 push opening the input script
+fn coinbase_height(coinbase: &CompressedTransaction) -> Option<BlockHeight> {
+    match coinbase.body() {
+        TransactionBodyBytes::V7(body) => Some(body.coinbase()?.block_height()),
+        body => {
+            let input = legacy_transparent(body)?.inputs().first()?;
+            bip34_height(input.script_sig().as_bytes()).map(BlockHeight::from)
+        }
+    }
 }
 
 /// BIP 34 height push: `OP_1`..`OP_16`, or 1–4 little-endian bytes (minimal `CScriptNum`)
@@ -205,91 +256,183 @@ fn bip34_height(script: &[u8]) -> Option<u32> {
 }
 
 fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
+    let txid = tx.txid();
+    let (no_sprout, no_actions) = (SproutData::default, OrchardData::default);
+    match tx.body() {
+        TransactionBodyBytes::Legacy(body) => Ok(Transaction {
+            txid,
+            transparent: transparent(body.transparent())?,
+            sprout: body.sprout().map_or_else(|| Ok(no_sprout()), sprout)?,
+            sapling: match body.sapling() {
+                // no spends or outputs: `valueBalanceSapling` MUST be 0 (protocol.pdf#txnconsensus)
+                Some(bundle) if !bundle.is_empty() => SaplingData {
+                    spends: bundle.spends().iter().map(|s| sapling_spend(s.nullifier())).collect(),
+                    outputs: bundle
+                        .outputs()
+                        .iter()
+                        .map(|o| sapling_output(o.cmu(), o.ephemeral_key(), o.enc_ciphertext()))
+                        .collect(),
+                    value_balance: balance(bundle.value_balance())?,
+                },
+                _ => SaplingData::default(),
+            },
+            orchard: no_actions(),
+            ironwood: no_actions(),
+            zip233_delta: ZatBalance::zero(),
+        }),
+        TransactionBodyBytes::V5(body) => Ok(Transaction {
+            txid,
+            transparent: transparent(body.transparent())?,
+            sprout: no_sprout(),
+            sapling: body.sapling().map_or_else(|| Ok(SaplingData::default()), sapling_bundle)?,
+            orchard: body.orchard().map_or_else(|| Ok(no_actions()), orchard_bundle)?,
+            ironwood: no_actions(),
+            zip233_delta: ZatBalance::zero(),
+        }),
+        TransactionBodyBytes::V6(body) => Ok(Transaction {
+            txid,
+            transparent: transparent(body.transparent())?,
+            sprout: no_sprout(),
+            sapling: body.sapling().map_or_else(|| Ok(SaplingData::default()), sapling_bundle)?,
+            orchard: body.orchard().map_or_else(|| Ok(no_actions()), orchard_bundle)?,
+            ironwood: body.ironwood().map_or_else(|| Ok(no_actions()), orchard_bundle)?,
+            zip233_delta: ZatBalance::zero(),
+        }),
+        TransactionBodyBytes::V7(body) => v7(txid, body),
+    }
+}
+
+/// ZIP 248: bundles keyed by type, each pool's value balance = its `mValuePoolDeltas` entry
+///
+/// - a pool's delta counts with or without its effect bundle (the fee is what the deltas leave)
+/// - transparent, coinbase and fee deltas unread (fee = spent − outputs + the other deltas)
+fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeError> {
+    for entry in body.value_pool_deltas() {
+        let (bundle_type, variant) = (entry.bundle_type(), entry.bundle_variant());
+        if !bundle_type.is_known() || variant != BundleVariant::DEFAULT {
+            let (bundle_type, variant) = (bundle_type.to_u64(), variant.to_u64());
+            return Err(DecodeError::UnregisteredBundle { bundle_type, variant });
+        }
+    }
+    let delta = |bundle: BundleType| balance(body.zec_value_pool_delta(bundle).unwrap_or(0));
+    let coinbase = body.coinbase().is_some();
+    let (inputs, outputs) = match body.transparent() {
+        None => (Vec::new(), Vec::new()),
+        Some(effects) => {
+            let (inputs, outputs) = (effects.pq_inputs().len(), effects.pq_outputs().len());
+            if inputs + outputs > 0 {
+                return Err(DecodeError::PostQuantumTransparent { inputs, outputs });
+            }
+            if coinbase && !effects.inputs().is_empty() {
+                return Err(DecodeError::CoinbaseInputs(effects.inputs().len()));
+            }
+            let inputs = effects.inputs().iter().map(|input| outpoint(input.prevout()));
+            (inputs.collect(), transparent_outputs(effects.outputs())?)
+        }
+    };
+    let (spends, shielded_outputs) =
+        body.sapling().map_or((&[][..], &[][..]), |bundle| (bundle.spends(), bundle.outputs()));
+    fn actions(bundle: Option<&V7OrchardBundleBytes>) -> &[OrchardActionBytes] {
+        bundle.map_or(&[], V7OrchardBundleBytes::actions)
+    }
     Ok(Transaction {
-        txid: tx.txid(),
-        transparent: transparent(tx),
-        sprout: sprout(tx)?,
-        sapling: sapling(tx),
-        orchard: orchard_shaped(tx.orchard_bundle()),
-        ironwood: orchard_shaped(tx.ironwood_bundle()),
+        txid,
+        transparent: TransparentData { coinbase, inputs, outputs },
+        sprout: SproutData::default(),
+        sapling: sapling(spends, shielded_outputs, delta(BundleType::SAPLING)?),
+        orchard: orchard_shaped(actions(body.orchard()), delta(BundleType::ORCHARD)?),
+        ironwood: orchard_shaped(actions(body.ironwood()), delta(BundleType::IRONWOOD)?),
+        zip233_delta: delta(BundleType::ZIP233_NSM)?,
     })
 }
 
-fn transparent(tx: &CompressedTransaction) -> TransparentData {
-    let Some(bundle) = tx.transparent_bundle() else {
-        return TransparentData::default();
-    };
-    let coinbase = bundle.is_coinbase();
+fn transparent(bundle: &LegacyTransparentBundleBytes) -> Result<TransparentData, DecodeError> {
+    let coinbase = spends_only_the_null_prevout(bundle);
     // coinbase input: null prevout, no value (protocol.pdf#coinbasetransactions §3.11)
     let inputs = match coinbase {
         true => Vec::new(),
-        false => bundle.vin.iter().map(|input| input.prevout().clone()).collect(),
+        false => bundle.inputs().iter().map(|input| outpoint(input.prevout())).collect(),
     };
-    let outputs = bundle
-        .vout
-        .iter()
-        .map(|output| TransparentOutput {
-            value: output.value(),
-            script: output.script_pubkey().clone(),
+    Ok(TransparentData { coinbase, inputs, outputs: transparent_outputs(bundle.outputs())? })
+}
+
+fn outpoint(prevout: &TransparentOutPointBytes) -> OutPoint {
+    OutPoint::from(*prevout)
+}
+
+fn transparent_outputs(
+    outputs: &[TransparentOutputBytes],
+) -> Result<Vec<TransparentOutput>, DecodeError> {
+    let decoded = outputs.iter().map(|output| {
+        let value = output.value().to_i64();
+        Ok(TransparentOutput {
+            value: Zatoshis::from_nonnegative_i64(value)
+                .map_err(|_| DecodeError::OutputValue(value))?,
+            script: Script::from(output.script_pubkey().clone()),
         })
-        .collect();
-    TransparentData { coinbase, inputs, outputs }
+    });
+    decoded.collect()
 }
 
-fn sprout(tx: &CompressedTransaction) -> Result<SproutData, DecodeError> {
-    let Some(bundle) = tx.sprout_bundle() else {
-        return Ok(SproutData::default());
-    };
-    // Σ net_value, net_value = vpub_new − vpub_old (protocol.pdf#joinsplit §3.5)
-    let balance = bundle.value_balance().ok_or(DecodeError::SproutBalance)?;
-    Ok(SproutData { value_balance: balance })
+/// `value_balance` = Σ `vpub_new` − Σ `vpub_old` (protocol.pdf#joinsplit §3.5)
+fn sprout(bundle: &SproutBundleBytes) -> Result<SproutData, DecodeError> {
+    let signed = |vpub: u64| Zatoshis::from_u64(vpub).map(ZatBalance::from).ok();
+    let net = bundle.joinsplits().iter().try_fold(ZatBalance::zero(), |net, joinsplit| {
+        (net + signed(joinsplit.vpub_new())?)? - signed(joinsplit.vpub_old())?
+    });
+    Ok(SproutData { value_balance: net.ok_or(DecodeError::SproutBalance)? })
 }
 
-fn sapling(tx: &CompressedTransaction) -> SaplingData {
-    let Some(bundle) = tx.sapling_bundle() else {
-        return SaplingData::default();
-    };
+/// A shielded value balance or v7 value pool delta, within ±the money supply
+fn balance(raw: i64) -> Result<ZatBalance, DecodeError> {
+    ZatBalance::from_i64(raw).map_err(|_| DecodeError::ValueBalance(raw))
+}
+
+fn sapling_spend(nullifier: &[u8; 32]) -> SaplingSpend {
+    SaplingSpend { nullifier: Nullifier(*nullifier) }
+}
+
+fn sapling_output(cmu: &[u8; 32], ephemeral_key: &[u8; 32], note: &[u8; 580]) -> SaplingOutput {
+    SaplingOutput {
+        cmu: NoteCommitment(*cmu),
+        ephemeral_key: EphemeralKey(*ephemeral_key),
+        enc_ciphertext: CompactCiphertext::prefix_of(note),
+    }
+}
+
+/// v5+ layout (v4's descriptions carry their proofs inline: other types, same fields)
+fn sapling(
+    spends: &[SaplingSpendBytes],
+    outputs: &[SaplingOutputBytes],
+    value_balance: ZatBalance,
+) -> SaplingData {
     SaplingData {
-        spends: bundle
-            .shielded_spends()
+        spends: spends.iter().map(|spend| sapling_spend(spend.nullifier())).collect(),
+        outputs: outputs
             .iter()
-            .map(|spend| SaplingSpend { nullifier: Nullifier(spend.nullifier().0) })
+            .map(|o| sapling_output(o.cmu(), o.ephemeral_key(), o.enc_ciphertext()))
             .collect(),
-        outputs: bundle
-            .shielded_outputs()
-            .iter()
-            .map(|output| SaplingOutput {
-                cmu: NoteCommitment(output.cmu().to_bytes()),
-                ephemeral_key: EphemeralKey(output.ephemeral_key().0),
-                enc_ciphertext: CompactCiphertext::prefix_of(output.enc_ciphertext()),
-            })
-            .collect(),
-        // v4 without spends or outputs → 0 (protocol.pdf#txnconsensus, zip-0225)
-        value_balance: *bundle.value_balance(),
+        value_balance,
     }
 }
 
-/// Orchard + Ironwood: one bundle shape (`BundleBytes`), so one projection
-fn orchard_shaped(bundle: Option<&OrchardBytes>) -> OrchardData {
-    let Some(bundle) = bundle else {
-        return OrchardData::default();
-    };
-    OrchardData {
-        actions: bundle
-            .actions()
-            .iter()
-            .map(|action| {
-                let note = action.encrypted_note();
-                OrchardAction {
-                    nullifier: Nullifier(action.nullifier().to_bytes()),
-                    cmx: NoteCommitment(action.cmx().to_bytes()),
-                    ephemeral_key: EphemeralKey(note.epk_bytes),
-                    enc_ciphertext: CompactCiphertext::prefix_of(&note.enc_ciphertext.0),
-                }
-            })
-            .collect(),
-        value_balance: *bundle.value_balance(),
-    }
+fn sapling_bundle(bundle: &SaplingBundleBytes) -> Result<SaplingData, DecodeError> {
+    Ok(sapling(bundle.spends(), bundle.outputs(), balance(bundle.value_balance())?))
+}
+
+fn orchard_bundle(bundle: &OrchardBundleBytes) -> Result<OrchardData, DecodeError> {
+    Ok(orchard_shaped(bundle.actions(), balance(bundle.value_balance())?))
+}
+
+/// Orchard + Ironwood: one action shape, so one projection
+fn orchard_shaped(actions: &[OrchardActionBytes], value_balance: ZatBalance) -> OrchardData {
+    let actions = actions.iter().map(|action| OrchardAction {
+        nullifier: Nullifier(*action.nullifier()),
+        cmx: NoteCommitment(*action.cmx()),
+        ephemeral_key: EphemeralKey(*action.ephemeral_key()),
+        enc_ciphertext: CompactCiphertext::prefix_of(action.enc_ciphertext()),
+    });
+    OrchardData { actions: actions.collect(), value_balance }
 }
 
 /// Transaction `index`'s own bytes inside block `raw`, iff that block is `at` (hash, coinbase
@@ -312,7 +455,7 @@ pub fn mined_transaction(raw: &[u8], at: BlockRef, index: u32, txid: TxId) -> Op
 mod tests {
     use proptest::{prop_assert, prop_assert_eq};
     use zcash_primitives::block::BlockHeader;
-    use zcash_primitives::transaction::Transaction as Librustzcash;
+    use zcash_primitives::transaction::{Transaction as Librustzcash, TxVersion};
 
     use super::*;
     use crate::testing::fixtures::{self, HEIGHTS};
@@ -429,49 +572,255 @@ mod tests {
     /// Σ vpub_new − Σ vpub_old = 6 500 (no fixture block and no `arb_tx` carries JoinSplits)
     #[test]
     fn sprout_value_balance_nets_every_joinsplit() {
-        use zcash_primitives::transaction::{
-            components::sprout::{Bundle, JsDescription, SproutProof, NOTE_CIPHERTEXT_SIZE},
-            Authorized, TransactionData, TxVersion,
+        use zcash_primitives::transaction::bytes::{
+            LegacyTransactionBodyBytes, SproutJoinSplitBytes, SproutProofBytes, TransactionBytes,
+            V4SaplingBundleBytes,
         };
-        use zcash_protocol::value::Zatoshis;
 
         let joinsplit = |old: u64, new: u64| {
-            JsDescription::from_parts(
-                Zatoshis::from_u64(old).expect("in range"),
-                Zatoshis::from_u64(new).expect("in range"),
+            SproutJoinSplitBytes::from_parts(
+                old,
+                new,
                 [1; 32],
                 [[2; 32]; 2],
                 [[3; 32]; 2],
                 [4; 32],
                 [5; 32],
                 [[6; 32]; 2],
-                SproutProof::Groth([7; 192]),
-                [[8; NOTE_CIPHERTEXT_SIZE]; 2],
+                SproutProofBytes::Groth([7; 192]),
+                [[8; 601]; 2],
             )
         };
-        let tx = TransactionData::<Authorized>::from_parts(
-            TxVersion::V4,
-            BranchId::Canopy,
-            0,
-            0.into(),
+        let joinsplits = vec![joinsplit(3_000, 10_000), joinsplit(500, 0)];
+        let sprout = SproutBundleBytes::from_parts(joinsplits, [9; 32], [10; 64]);
+        let body = LegacyTransactionBodyBytes::from_parts(
+            LegacyTransparentBundleBytes::default(),
+            Some(V4SaplingBundleBytes::from_parts(0, Vec::new(), Vec::new())),
+            Some(sprout.expect("two JoinSplits")),
             None,
-            Some(Bundle {
-                joinsplits: vec![joinsplit(3_000, 10_000), joinsplit(500, 0)],
-                joinsplit_pubkey: [9; 32],
-                joinsplit_sig: [10; 64],
-            }),
-            None,
-            None,
-        )
-        .freeze()
-        .expect("v4 freezes");
+        );
+        let body = TransactionBodyBytes::Legacy(body.expect("no binding sig, no Sapling data"));
+        let tx = TransactionBytes::from_parts(TxVersion::V4, None, 0, 0.into(), body);
         let mut raw = Vec::new();
-        tx.write(&mut raw).expect("writes");
+        tx.expect("a v4 body").write(&mut raw).expect("writes");
 
         let decoded = decode_transaction(&raw).expect("decodes");
 
         let balance = i64::from(decoded.sprout.value_balance);
         assert_eq!(balance, 6_500, "(10 000 + 0) − (3 000 + 500)");
+    }
+
+    /// One NU8 block of two v7 transactions (ZIP 248), written by librustzcash's byte tier
+    ///
+    /// - coinbase = its coinbase bundle (no null prevout): block height = the bundle's 7
+    /// - payment: each pool = its effect bundle + its value pool delta, fee = what the deltas
+    ///   leave (10 000 spent − 9 000 paid + 200 − 50 + 25 − 300 removed by ZIP 233 = 875)
+    /// - refused naming the rule: ZIP 273 post-quantum coins, a delta outside ZIP 248's registry
+    ///   or the money supply, a coinbase spending an input
+    #[test]
+    fn a_v7_block_decodes_by_its_bundles_and_value_pool_deltas() {
+        use zcash_primitives::transaction::bytes::{
+            CoinbaseBundleBytes, PqOutputBytes, TransactionBytes, TransparentEffectsBytes,
+            TransparentInputEffectingBytes, TransparentOutputValueBytes, V7EffectBundleBytes,
+            V7SaplingBundleBytes, ValuePoolDeltaBytes,
+        };
+        use zcash_transparent::bundle::pq;
+        use zingod_primitives::types::{BlockCommitments, EquihashSolution, Fee, MerkleRoot};
+
+        let nu8 = u32::from(BranchId::Nu8);
+        let written = |deltas: &[(u64, i64)], effects: Vec<V7EffectBundleBytes>| {
+            let delta = |&(bundle, zats): &(u64, i64)| {
+                let bundle = BundleType::new(bundle).expect("a bundle type");
+                ValuePoolDeltaBytes::from_parts(bundle, BundleVariant::DEFAULT, zats)
+                    .expect("a nonzero delta")
+            };
+            let deltas = deltas.iter().map(delta).collect();
+            let body = V7TransactionBodyBytes::from_parts(deltas, effects, Vec::new());
+            let tx = TransactionBytes::from_v7_parts(nu8, 20.into(), body.expect("canonical maps"));
+            let mut raw = Vec::new();
+            tx.expect("NU8's branch id").write(&mut raw).expect("a Vec takes every write");
+            raw
+        };
+        let script = Script(zcash_script::script::Code(vec![0x51]));
+        let output = |zats: i64| {
+            let value = TransparentOutputValueBytes::from_i64(zats);
+            TransparentOutputBytes::from_parts(value, (&script).into())
+        };
+        let spent = OutPoint::new([0xaa; 32], 1);
+        let input = TransparentInputEffectingBytes::from_parts((&spent).into(), u32::MAX);
+        let pq_output = PqOutputBytes::from_parts(
+            TransparentOutputValueBytes::from_i64(9_000),
+            pq::Format::V0,
+            pq::Scheme::BONSAI,
+            pq::Commitment::from_bytes([0xcc; 32]),
+        );
+        let transparent = |inputs, outputs, pq_inputs, pq_outputs| {
+            let effects =
+                TransparentEffectsBytes::from_parts(inputs, outputs, pq_inputs, pq_outputs, 0);
+            V7EffectBundleBytes::Transparent(effects)
+        };
+        let coinbase_bundle = || {
+            let bundle =
+                CoinbaseBundleBytes::from_parts(7.into(), 500, Vec::new(), vec![0x5a], None);
+            V7EffectBundleBytes::Coinbase(bundle.expect("no lockbox deposits"))
+        };
+        let action = |tag: u8| {
+            OrchardActionBytes::from_parts(
+                [1; 32],
+                [tag; 32],
+                [2; 32],
+                [tag + 1; 32],
+                [3; 32],
+                [tag; 580],
+                [4; 80],
+            )
+        };
+        let sapling = V7EffectBundleBytes::Sapling(V7SaplingBundleBytes::from_parts(
+            vec![SaplingSpendBytes::from_parts([1; 32], [0x10; 32], [2; 32])],
+            vec![SaplingOutputBytes::from_parts(
+                [1; 32],
+                [0x11; 32],
+                [3; 32],
+                [0x12; 580],
+                [4; 80],
+            )],
+        ));
+        let orchard = V7EffectBundleBytes::Orchard(V7OrchardBundleBytes::from_parts(
+            vec![action(0x20)],
+            0b11,
+        ));
+        let ironwood = V7EffectBundleBytes::Ironwood(V7OrchardBundleBytes::from_parts(
+            vec![action(0x30)],
+            0b11,
+        ));
+        let (transparent_id, coinbase_id, fee_id) = (
+            BundleType::TRANSPARENT.to_u64(),
+            BundleType::COINBASE.to_u64(),
+            BundleType::FEE.to_u64(),
+        );
+        let (sapling_id, orchard_id, ironwood_id, zip233_id) = (
+            BundleType::SAPLING.to_u64(),
+            BundleType::ORCHARD.to_u64(),
+            BundleType::IRONWOOD.to_u64(),
+            BundleType::ZIP233_NSM.to_u64(),
+        );
+        let coinbase = written(
+            &[(transparent_id, -1_375), (coinbase_id, 500), (fee_id, 875)],
+            vec![transparent(vec![], vec![output(1_375)], vec![], vec![]), coinbase_bundle()],
+        );
+        let payment_deltas = [
+            (transparent_id, 1_000),
+            (sapling_id, 200),
+            (orchard_id, -50),
+            (ironwood_id, 25),
+            (fee_id, -875),
+            (zip233_id, -300),
+        ];
+        let payment = written(
+            &payment_deltas,
+            vec![
+                transparent(vec![input.clone()], vec![output(9_000)], vec![], vec![]),
+                sapling,
+                orchard,
+                ironwood,
+            ],
+        );
+        let txid =
+            |raw: &[u8]| CompressedTransaction::read(raw).expect("librustzcash reads it").txid();
+        let header = DecodedHeader {
+            hash: BlockHash([0; 32]),
+            version: 4,
+            prev_hash: BlockHash([0x77; 32]),
+            height: 7.into(),
+            time: 1_700_000_000,
+            merkle_root: MerkleRoot([0; 32]),
+            block_commitments: BlockCommitments([0; 32]),
+            bits: CompactDifficulty::try_from_bits(0x200f_0f0f).expect("regtest nBits"),
+            nonce: [0; 32],
+            solution: EquihashSolution::Regtest([0; 36]),
+        };
+        let raw = [&crate::testing::encode_header(&header)[..], &[2], &coinbase, &payment].concat();
+
+        let block = decode_block(&raw).expect("a v7 block decodes");
+
+        let compact = |tag: u8| CompactCiphertext([tag; 52]);
+        let pool_action = |tag: u8| OrchardAction {
+            nullifier: Nullifier([tag; 32]),
+            cmx: NoteCommitment([tag + 1; 32]),
+            ephemeral_key: EphemeralKey([3; 32]),
+            enc_ciphertext: compact(tag),
+        };
+        let paid = |zats: u64| TransparentOutput {
+            value: Zatoshis::from_u64(zats).expect("in supply"),
+            script: script.clone(),
+        };
+        let zats = |zats: i64| ZatBalance::from_i64(zats).expect("in supply");
+        let expected = [
+            Transaction {
+                txid: txid(&coinbase),
+                transparent: TransparentData {
+                    coinbase: true,
+                    inputs: vec![],
+                    outputs: vec![paid(1_375)],
+                },
+                sprout: SproutData::default(),
+                sapling: SaplingData::default(),
+                orchard: OrchardData::default(),
+                ironwood: OrchardData::default(),
+                zip233_delta: zats(0),
+            },
+            Transaction {
+                txid: txid(&payment),
+                transparent: TransparentData {
+                    coinbase: false,
+                    inputs: vec![spent.clone()],
+                    outputs: vec![paid(9_000)],
+                },
+                sprout: SproutData::default(),
+                sapling: SaplingData {
+                    spends: vec![SaplingSpend { nullifier: Nullifier([0x10; 32]) }],
+                    outputs: vec![SaplingOutput {
+                        cmu: NoteCommitment([0x11; 32]),
+                        ephemeral_key: EphemeralKey([3; 32]),
+                        enc_ciphertext: compact(0x12),
+                    }],
+                    value_balance: zats(200),
+                },
+                orchard: OrchardData { actions: vec![pool_action(0x20)], value_balance: zats(-50) },
+                ironwood: OrchardData { actions: vec![pool_action(0x30)], value_balance: zats(25) },
+                zip233_delta: zats(-300),
+            },
+        ];
+        assert_eq!(u32::from(block.header().height), 7, "height = the coinbase bundle's");
+        assert_eq!(format!("{:#?}", block.transactions()), format!("{expected:#?}"));
+        let ten_thousand = Zatoshis::from_u64(10_000).expect("in supply");
+        let fees: Vec<_> = block.transactions().iter().map(|tx| tx.fee(ten_thousand)).collect();
+        let fee = Fee::Paid(Zatoshis::from_u64(875).expect("in supply"));
+        assert_eq!(fees, [Ok(Fee::Coinbase), Ok(fee)], "payment: −its fee delta");
+
+        let pq_paid = || transparent(vec![], vec![], vec![], vec![pq_output.clone()]);
+        let pq_spent = || transparent(vec![], vec![output(9_000)], vec![input.clone()], vec![]);
+        let spending_coinbase =
+            || transparent(vec![input.clone()], vec![output(1_375)], vec![], vec![]);
+        let over_supply = 21_000_000 * 100_000_000 + 1;
+        #[rustfmt::skip]
+        let refused = [
+            ("a PQ output",          written(&[(transparent_id, -9_000)], vec![pq_paid()]),                   "PostQuantumTransparent { inputs: 0, outputs: 1 }"),
+            ("a PQ input",           written(&[(transparent_id, 1_000)], vec![pq_spent()]),                   "PostQuantumTransparent { inputs: 1, outputs: 0 }"),
+            ("bundle type 7's delta", written(&[(fee_id, -5), (7, 5)], vec![]),                               "UnregisteredBundle { bundle_type: 7, variant: 0 }"),
+            ("Orchard delta > supply", written(&[(orchard_id, over_supply)], vec![]),                         "ValueBalance(2100000000000001)"),
+            ("a coinbase's input",   written(&[(coinbase_id, 500)], vec![spending_coinbase(), coinbase_bundle()]), "CoinbaseInputs(1)"),
+        ];
+        for (case, raw, rejection) in refused {
+            let decoded = decode_transaction(&raw).map(|tx| tx.txid);
+            let named = decoded.as_ref().map_err(|refused| format!("{refused:?}"));
+            assert_eq!(named, Err(rejection.to_owned()), "{case}");
+            let prepared = prepare_transaction(&raw).map(|prepared| prepared.branch);
+            assert!(
+                matches!(prepared, Ok(Some(BranchId::Nu8))),
+                "{case}: still prepares: {prepared:?}"
+            );
+        }
     }
 
     /// ZIP 203: expiry ≤ 499 999 999 prepares, one above is refused naming it
@@ -498,7 +847,7 @@ mod tests {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             let tx = &self.0;
             let transparent =
-                tx.transparent_bundle().map_or((0, 0), |b| (b.vin.len(), b.vout.len()));
+                tx.transparent_bundle().map_or((0, 0), |b| (b.vin().len(), b.vout().len()));
             let sapling = tx
                 .sapling_bundle()
                 .map_or((0, 0), |b| (b.shielded_spends().len(), b.shielded_outputs().len()));
@@ -523,6 +872,7 @@ mod tests {
             arb_tx(BranchId::Sapling),
             arb_tx(BranchId::Nu5),
             arb_tx(BranchId::Nu6_3),
+            arb_tx(BranchId::Nu8),
         ]
         .prop_map(Arb)
     }
@@ -543,8 +893,8 @@ mod tests {
             ..proptest::prelude::ProptestConfig::with_cases(64)
         })]
 
-        /// librustzcash-written txs of every format Zingod serves (Sapling v4, NU5 v5, NU6.3 v5 +
-        /// v6 with Ironwood) decode to their source
+        /// librustzcash-written txs of every format Zingod serves (Sapling v4, NU5 v5, NU6.3 v6
+        /// with Ironwood, NU8 v7 with a ZIP 233 amount) decode to their source
         #[test]
         fn transactions_decode_to_their_source(tx in arb_any_served_format()) {
             let (tx, raw) = (&tx.0, written(&tx.0));
@@ -555,12 +905,19 @@ mod tests {
             let reference = Librustzcash::read(&raw[..], tx.consensus_branch_id())
                 .expect("librustzcash reads its own bytes");
             prop_assert_eq!(decoded.txid, reference.txid(), "txid");
-            let vout: Vec<u64> =
-                decoded.transparent.outputs.iter().map(|o| o.value.into_u64()).collect();
-            let source_vout: Vec<u64> = tx
-                .transparent_bundle()
-                .map_or(vec![], |b| b.vout.iter().map(|o| o.value().into_u64()).collect());
-            prop_assert_eq!(vout, source_vout, "transparent output values");
+            let transparent = tx.transparent_bundle();
+            let spent: Vec<OutPoint> = decoded.transparent.inputs.clone();
+            let source_spent: Vec<OutPoint> =
+                transparent.map_or(vec![], |b| b.vin().iter().map(|i| i.prevout().clone()).collect());
+            prop_assert_eq!(spent, source_spent, "transparent prevouts, input order");
+            let vout: Vec<(u64, &Script)> =
+                decoded.transparent.outputs.iter().map(|o| (o.value.into_u64(), &o.script)).collect();
+            let source_vout: Vec<(u64, &Script)> = transparent.map_or(vec![], |b| {
+                b.vout().iter().map(|o| (o.value().into_u64(), o.script_pubkey())).collect()
+            });
+            prop_assert_eq!(vout, source_vout, "transparent outputs, vout order");
+            let removed = -i64::from(ZatBalance::from(tx.zip233_amount()));
+            prop_assert_eq!(i64::from(decoded.zip233_delta), removed, "ZIP 233 delta (0 before v7)");
             let sapling = tx.sapling_bundle();
             let spends: Vec<_> = decoded.sapling.spends.iter().map(|s| s.nullifier.0).collect();
             let source_spends: Vec<_> = sapling
@@ -620,9 +977,9 @@ mod tests {
             prop_assert_eq!(prepared.txid, reference.txid(), "txid");
             let stated = (expiry != 0).then_some(expiry);
             prop_assert_eq!(prepared.expiry_height.map(u32::from), stated, "expiry (0 = none)");
-            let embeds = matches!(tx.version(), TxVersion::V5 | TxVersion::V6);
+            let embeds = !matches!(tx.version(), TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4);
             let branch = embeds.then(|| tx.consensus_branch_id());
-            prop_assert_eq!(prepared.branch, branch, "branch id, embedded by v5 / v6 only");
+            prop_assert_eq!(prepared.branch, branch, "branch id, embedded from v5 on");
             let padded = prepare_transaction(&[&raw[..], &[0]].concat()).map(|p| p.txid);
             let padded_named = matches!(padded, Err(DecodeError::Trailing(1)));
             prop_assert!(padded_named, "padded by 1 byte: {:?}", padded);

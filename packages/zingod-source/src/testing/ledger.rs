@@ -49,7 +49,7 @@ pub enum Refused {
     CoinbaseFee,
     #[error("a coinbase is never unmined")]
     Coinbase,
-    #[error("spends {}:{}, not unspent on this branch", .0.txid(), .0.n())]
+    #[error("spends {}:{}, not unspent on this branch", TxId::from_bytes(*.0.hash()), .0.n())]
     Unspent(OutPoint),
     #[error("takes {0} from a pool holding less (ZIP 209)")]
     Drained(i64),

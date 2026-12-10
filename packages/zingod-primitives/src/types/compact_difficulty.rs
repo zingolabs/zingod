@@ -11,7 +11,7 @@
 use core::fmt;
 use core::num::NonZeroU64;
 
-use zcash_encoding::ReverseHex;
+use zcash_encoding::{ReverseHex, ReverseHexError};
 use zcash_protocol::BlockHash;
 
 // lints fire inside `uint`'s expansion (third-party code)
@@ -125,7 +125,7 @@ impl Target {
     }
 
     /// Display-order (big-endian) hex, as zcashd `uint256S` (`chainparams.cpp` `powLimit`)
-    pub fn from_hex(hex: &str) -> Option<Self> {
+    pub fn from_hex(hex: &str) -> Result<Self, ReverseHexError> {
         ReverseHex::decode(hex).map(|bytes| Self(U256::from_little_endian(&bytes)))
     }
 }
