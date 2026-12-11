@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 use zcash_protocol::TxId;
 use zingod_persistence::{BlockChanges, MapRead, Store};
-use zingod_primitives::types::Block;
+use zingod_primitives::types::{Block, TransparentLock};
 use zingod_sync::{
     apply, assert_next, blocking, commit, held, ran, IndexHandle, IndexPublisher, Subscription,
 };
 
 use crate::{
-    address::AddressKey,
-    layout::{encode_receive, encode_spend, encode_spent_key, ReceiveKey, ReceiveRow, Spend},
-    TransparentAddressReader, RECEIVES, SPENT,
+    address::{AddressKey, PqKey},
+    layout::{
+        encode_pq_receive, encode_receive, encode_spend, encode_spent_key, PqReceiveKey,
+        PqReceiveRow, ReceiveKey, ReceiveRow, Spend,
+    },
+    TransparentAddressReader, PQ_RECEIVES, RECEIVES, SPENT,
 };
 
 pub struct TransparentAddressIndexWriter<S: Store> {
@@ -65,10 +68,11 @@ impl<S: Store<View: MapRead>> TransparentAddressIndexWriter<S> {
     }
 }
 
-/// `block` onto `parent`: its `receives` and `spent` rows
+/// `block` onto `parent`: its `receives`, `pq_receives` and `spent` rows
 ///
 /// - projection, no lookups: a spend keyed by its outpoint (all a transparent input carries),
 ///   never resolved to an address
+/// - `spent` = both input kinds (one outpoint index space, ZIP 273)
 pub fn fold<V: MapRead>(
     parent: &TransparentAddressReader<V>,
     block: &Block,
@@ -79,16 +83,25 @@ pub fn fold<V: MapRead>(
     for tx in block.transactions() {
         // coinbase inputs elided upstream (`zingod-source` decode.rs)
         let mut spent = out.map(SPENT);
-        for input in &tx.transparent.inputs {
+        for input in tx.transparent.spent() {
             let key = encode_spent_key(&TxId::from_bytes(*input.hash()), input.n());
             spent.insert(&key, &encode_spend(&Spend { height, spender: tx.txid }));
         }
-        let mut receives = out.map(RECEIVES);
         for (vout, output) in (0u32..).zip(&tx.transparent.outputs) {
-            let address = AddressKey::of_script(&output.script.0 .0);
-            let key = ReceiveKey { address, height, txid: tx.txid, vout };
-            let (key, value) = encode_receive(&ReceiveRow { key, value: output.value });
-            receives.insert(&key, &value);
+            let (txid, value) = (tx.txid, output.value);
+            match &output.lock {
+                TransparentLock::Script(script) => {
+                    let address = AddressKey::of_script(&script.0 .0);
+                    let key = ReceiveKey { address, height, txid, vout };
+                    let (key, value) = encode_receive(&ReceiveRow { key, value });
+                    out.map(RECEIVES).insert(&key, &value);
+                }
+                TransparentLock::Pq(lock) => {
+                    let key = PqReceiveKey { lock: PqKey::from(lock), height, txid, vout };
+                    let (key, value) = encode_pq_receive(&PqReceiveRow { key, value });
+                    out.map(PQ_RECEIVES).insert(&key, &value);
+                }
+            }
         }
     }
 }
@@ -103,16 +116,21 @@ mod tests {
     use zcash_protocol::value::Zatoshis;
     use zcash_script::script::Code;
     use zcash_transparent::address::{Script, TransparentAddress};
-    use zcash_transparent::bundle::OutPoint;
+    use zcash_transparent::bundle::{pq, OutPoint};
     use zingod_persistence::{fs::SimFs, DiskStore, DiskView, Schema, View};
-    use zingod_source::testing::{h, p2pkh, MockChain};
+    use zingod_primitives::types::PqLock;
+    use zingod_source::testing::{h, p2pkh, raw_v7_transparent, MockChain};
     use zingod_sync::testing::{
         block_on_paused, moves, open, step, write_buffers, FinalizedStreamFixture, Move, Writer,
         QUEUE,
     };
 
     use super::*;
-    use crate::{address::AddressKey, AddressUtxo, ServeError};
+    use crate::{
+        address::{AddressKey, ReceiverKey},
+        layout::Received,
+        AddressUtxo, Receiver, ServeError,
+    };
 
     const SCHEMA: Schema = crate::schema(NetworkType::Regtest);
 
@@ -161,24 +179,114 @@ mod tests {
 
         store.apply(changes);
         let read = TransparentAddressReader::new(store.applied());
-        let unspent = read.unspent(&[alice, bob, AddressKey::opaque()], H0, usize::MAX);
-        let at_genesis = |address, vout, value| ReceiveRow {
-            key: ReceiveKey { address, height: H0, txid: coinbase, vout },
-            value: zats(value),
-        };
-        let expected = vec![
-            vec![],
-            vec![at_genesis(bob, 1, 70), bob_receive],
-            vec![at_genesis(AddressKey::opaque(), 2, 1)],
-        ];
+        let asked = [alice, bob, AddressKey::opaque()].map(ReceiverKey::Address);
+        let unspent = read.unspent(&asked, H0, usize::MAX);
+        let at_genesis =
+            |vout, value| Received { height: H0, txid: coinbase, vout, value: zats(value) };
+        let expected =
+            vec![vec![], vec![at_genesis(1, 70), bob_receive.received()], vec![at_genesis(2, 1)]];
         assert_eq!(unspent, Some(expected), "unspent of [alice, bob, opaque]");
-        let alice_receive = at_genesis(alice, 0, 500).key;
-        let spends = read.spends_of(&[alice_receive]);
+        let spends = read.spends_of(&[at_genesis(0, 500)]);
         assert_eq!(
             spends,
             vec![Some(Spend { height: h(1), spender })],
             "alice's receive: spent by 1"
         );
+    }
+
+    /// ZIP 273 over three blocks: genesis pays alice 1 000; block 1's v7 tx spends it, pays bob
+    /// 300 (index 0) + lock `bonsai` 600 (index 1 = after the legacy output); block 2's v7 tx
+    /// spends that by a post-quantum input, pays `bonsai` 250 + `other` 300 (`bonsai`'s
+    /// commitment under another scheme)
+    ///
+    /// - block 1's `BlockChanges`: the lock's receive in `pq_receives` only, bob's in `receives`
+    /// - one request mixing locks and an address: each its own utxos and balance, the spent 600
+    ///   gone, same commitment + another scheme = another receiver
+    /// - `as_of(1)`: the 600 still unspent
+    #[test]
+    fn a_post_quantum_output_is_received_by_its_lock_and_retired_by_a_post_quantum_input() {
+        let zats = |n: u64| Zatoshis::from_u64(n).expect("in supply");
+        let lock = |scheme: u8| PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::from_byte(scheme),
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
+        let (bonsai, other) = (lock(1), lock(2));
+        let bob = TransparentAddress::PublicKeyHash([0xb0; 20]);
+        let mut chain =
+            MockChain::regtest().genesis_with(|b| b.coinbase(|c| c.pay(&p2pkh([0xa1; 20]), 1_000)));
+        let alice_paid = chain.output(chain.genesis(), 0, 0);
+        let pays_bob = p2pkh([0xb0; 20]);
+        let (funding, raw) = raw_v7_transparent(
+            std::slice::from_ref(&alice_paid),
+            &[(&pays_bob, 300)],
+            &[],
+            &[(bonsai, 600)],
+            100,
+        );
+        chain.mine(|b| b.raw_tx(raw));
+        let locked = OutPoint::new(funding.into(), 1);
+        let (moving, raw) = raw_v7_transparent(
+            &[],
+            &[],
+            std::slice::from_ref(&locked),
+            &[(bonsai, 250), (other, 300)],
+            50,
+        );
+        let two = chain.mine(|b| b.raw_tx(raw));
+        let blocks = chain.blocks(two);
+        let mut store = open(&SimFs::new(), &SCHEMA, NonZeroUsize::MAX);
+        let mut genesis = store.changes(blocks[0].block_ref());
+        fold(&TransparentAddressReader::new(store.applied()), &blocks[0], &mut genesis);
+        store.apply(genesis);
+
+        let mut changes = store.changes(blocks[1].block_ref());
+        fold(&TransparentAddressReader::new(store.applied()), &blocks[1], &mut changes);
+
+        let locked_receive = PqReceiveRow {
+            key: PqReceiveKey { lock: PqKey::from(&bonsai), height: h(1), txid: funding, vout: 1 },
+            value: zats(600),
+        };
+        let (key, value) = encode_pq_receive(&locked_receive);
+        let pq_receives: Vec<_> = changes.inserts(PQ_RECEIVES).collect();
+        assert_eq!(pq_receives, vec![(&key[..], &value[..])], "pq_receives: the lock's 600");
+        let bob_receive = ReceiveRow {
+            key: ReceiveKey {
+                address: AddressKey::p2pkh([0xb0; 20]),
+                height: h(1),
+                txid: funding,
+                vout: 0,
+            },
+            value: zats(300),
+        };
+        let (key, value) = encode_receive(&bob_receive);
+        let receives: Vec<_> = changes.inserts(RECEIVES).collect();
+        assert_eq!(receives, vec![(&key[..], &value[..])], "receives: bob's 300 only");
+
+        store.apply(changes);
+        let mut changes = store.changes(blocks[2].block_ref());
+        fold(&TransparentAddressReader::new(store.applied()), &blocks[2], &mut changes);
+        store.apply(changes);
+        let read = TransparentAddressReader::new(store.applied());
+        let asked = [Receiver::Pq(bonsai), Receiver::Address(bob), Receiver::Pq(other)];
+        let utxo = |txid: TxId, vout, height, value| AddressUtxo {
+            outpoint: OutPoint::new(txid.into(), vout),
+            height: h(height),
+            value: zats(value),
+        };
+        let expected = vec![
+            vec![utxo(moving, 0, 2, 250)],
+            vec![utxo(funding, 0, 1, 300)],
+            vec![utxo(moving, 1, 2, 300)],
+        ];
+        assert_eq!(read.utxos_of(&asked, H0), Ok(expected), "utxos of [bonsai, bob, other]");
+        let balances = read.balances(&asked);
+        assert_eq!(balances, Ok(vec![zats(250), zats(300), zats(300)]), "balances, same order");
+        let touching = read.transactions(&bonsai, H0, h(2));
+        assert_eq!(touching, Ok(vec![funding, moving]), "bonsai: paid by 1, spent + paid by 2");
+        let at_one = read.clone().as_of(h(1));
+        let unspent = at_one.utxos_of(&[bonsai], H0);
+        assert_eq!(unspent, Ok(vec![vec![utxo(funding, 1, 1, 600)]]), "as_of(1): the 600 unspent");
     }
 
     /// Ten one-block commits, crashed at every persistence point: each state reopens to a durable

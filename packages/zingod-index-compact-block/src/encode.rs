@@ -8,7 +8,7 @@ use bytes::Bytes;
 use prost::Message;
 use zcash_protocol::value::Zatoshis;
 use zingod_primitives::types::{
-    Block, BlockFees, Fee, OrchardAction, Transaction, TreeSize, TreeSizes,
+    Block, BlockFees, Fee, OrchardAction, Transaction, TransparentLock, TreeSize, TreeSizes,
 };
 use zingod_proto::frame::{frame_into, FRAME_HEADER};
 use zingod_proto::proto::compact_formats;
@@ -112,13 +112,19 @@ pub fn compact_tx(
                 prevout_index: input.n(),
             })
             .collect(),
+        // post-quantum inputs + outputs (ZIP 273) unsent: `CompactTx` has no field for them yet
+        // (zcash/lightwallet-protocol#39); they follow the legacy outputs, so `vout` positions
+        // stay outpoint indexes
         vout: tx
             .transparent
             .outputs
             .iter()
-            .map(|output| compact_formats::TxOut {
-                value: output.value.into_u64(),
-                script_pub_key: output.script.0 .0.clone(),
+            .filter_map(|output| match &output.lock {
+                TransparentLock::Script(script) => Some(compact_formats::TxOut {
+                    value: output.value.into_u64(),
+                    script_pub_key: script.0 .0.clone(),
+                }),
+                TransparentLock::Pq(_) => None,
             })
             .collect(),
     }

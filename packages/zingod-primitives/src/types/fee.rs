@@ -77,7 +77,9 @@ impl BlockFees {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{OrchardData, SaplingData, SproutData, TransparentData, TransparentOutput};
+    use crate::types::{
+        OrchardData, SaplingData, SproutData, TransparentData, TransparentLock, TransparentOutput,
+    };
     use zcash_protocol::value::MAX_MONEY;
     use zcash_protocol::TxId;
     use zcash_transparent::address::Script;
@@ -92,7 +94,7 @@ mod tests {
         let tx = |coinbase: bool, outputs: &[u64], pools: [i64; 5]| {
             let output = |value: u64| TransparentOutput {
                 value: Zatoshis::from_u64(value).expect("in supply"),
-                script: Script::default(),
+                lock: TransparentLock::Script(Script::default()),
             };
             let signed = |n: i64| ZatBalance::from_i64(n).expect("in supply");
             Transaction {
@@ -100,6 +102,7 @@ mod tests {
                 transparent: TransparentData {
                     coinbase,
                     inputs: Vec::new(),
+                    pq_inputs: Vec::new(),
                     outputs: outputs.iter().copied().map(output).collect(),
                 },
                 sprout: SproutData { value_balance: signed(pools[0]) },

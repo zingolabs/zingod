@@ -11,8 +11,9 @@ use std::ops::Range;
 use zcash_encoding::CompactSize;
 use zcash_primitives::transaction::bytes::{
     BundleType, BundleVariant, LegacyTransparentBundleBytes, OrchardActionBytes,
-    OrchardBundleBytes, SaplingBundleBytes, SaplingOutputBytes, SaplingSpendBytes,
-    SproutBundleBytes, TransactionBodyBytes, TransparentOutPointBytes, TransparentOutputBytes,
+    OrchardBundleBytes, PqOutputBytes, SaplingBundleBytes, SaplingOutputBytes, SaplingSpendBytes,
+    SproutBundleBytes, TransactionBodyBytes, TransparentInputEffectingBytes,
+    TransparentOutPointBytes, TransparentOutputBytes, TransparentOutputValueBytes,
     V7OrchardBundleBytes, V7TransactionBodyBytes,
 };
 use zcash_primitives::transaction::CompressedTransaction;
@@ -24,8 +25,8 @@ use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::{
     Block, BlockRef, CompactCiphertext, CompactDifficulty, CompactDifficultyError, DecodedHeader,
     EphemeralKey, HeaderBytes, HeaderError, NoteCommitment, Nullifier, OrchardAction, OrchardData,
-    SaplingData, SaplingOutput, SaplingSpend, SproutData, Transaction, TransparentData,
-    TransparentOutput,
+    PqLock, SaplingData, SaplingOutput, SaplingSpend, SproutData, Transaction, TransparentData,
+    TransparentLock, TransparentOutput,
 };
 
 use crate::{FailureMode, NonDomainError, QueryError};
@@ -63,11 +64,6 @@ pub enum DecodeError {
         "v7 value pool delta for bundle ({bundle_type}, {variant}), outside ZIP 248's registry"
     )]
     UnregisteredBundle { bundle_type: u64, variant: u64 },
-    #[error(
-        "{inputs} post-quantum transparent inputs and {outputs} outputs (ZIP 273): no index \
-         represents them"
-    )]
-    PostQuantumTransparent { inputs: usize, outputs: usize },
 }
 
 /// ZIP-203: `nExpiryHeight` ≤ this, or the transaction is invalid on its own
@@ -316,18 +312,25 @@ fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeEr
     }
     let delta = |bundle: BundleType| balance(body.zec_value_pool_delta(bundle).unwrap_or(0));
     let coinbase = body.coinbase().is_some();
-    let (inputs, outputs) = match body.transparent() {
-        None => (Vec::new(), Vec::new()),
+    let transparent = match body.transparent() {
+        None => TransparentData { coinbase, ..TransparentData::default() },
         Some(effects) => {
-            let (inputs, outputs) = (effects.pq_inputs().len(), effects.pq_outputs().len());
-            if inputs + outputs > 0 {
-                return Err(DecodeError::PostQuantumTransparent { inputs, outputs });
+            let spent = effects.inputs().len() + effects.pq_inputs().len();
+            if coinbase && spent > 0 {
+                return Err(DecodeError::CoinbaseInputs(spent));
             }
-            if coinbase && !effects.inputs().is_empty() {
-                return Err(DecodeError::CoinbaseInputs(effects.inputs().len()));
+            let prevout = |input: &TransparentInputEffectingBytes| outpoint(input.prevout());
+            // ZIP 273: one outpoint index space, post-quantum output `j` = index `n + j`
+            let mut outputs = transparent_outputs(effects.outputs())?;
+            for output in effects.pq_outputs() {
+                outputs.push(pq_output(output)?);
             }
-            let inputs = effects.inputs().iter().map(|input| outpoint(input.prevout()));
-            (inputs.collect(), transparent_outputs(effects.outputs())?)
+            TransparentData {
+                coinbase,
+                inputs: effects.inputs().iter().map(prevout).collect(),
+                pq_inputs: effects.pq_inputs().iter().map(prevout).collect(),
+                outputs,
+            }
         }
     };
     let (spends, shielded_outputs) =
@@ -337,7 +340,7 @@ fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeEr
     }
     Ok(Transaction {
         txid,
-        transparent: TransparentData { coinbase, inputs, outputs },
+        transparent,
         sprout: SproutData::default(),
         sapling: sapling(spends, shielded_outputs, delta(BundleType::SAPLING)?),
         orchard: orchard_shaped(actions(body.orchard()), delta(BundleType::ORCHARD)?),
@@ -353,7 +356,8 @@ fn transparent(bundle: &LegacyTransparentBundleBytes) -> Result<TransparentData,
         true => Vec::new(),
         false => bundle.inputs().iter().map(|input| outpoint(input.prevout())).collect(),
     };
-    Ok(TransparentData { coinbase, inputs, outputs: transparent_outputs(bundle.outputs())? })
+    let outputs = transparent_outputs(bundle.outputs())?;
+    Ok(TransparentData { coinbase, inputs, pq_inputs: Vec::new(), outputs })
 }
 
 fn outpoint(prevout: &TransparentOutPointBytes) -> OutPoint {
@@ -364,14 +368,26 @@ fn transparent_outputs(
     outputs: &[TransparentOutputBytes],
 ) -> Result<Vec<TransparentOutput>, DecodeError> {
     let decoded = outputs.iter().map(|output| {
-        let value = output.value().to_i64();
         Ok(TransparentOutput {
-            value: Zatoshis::from_nonnegative_i64(value)
-                .map_err(|_| DecodeError::OutputValue(value))?,
-            script: Script::from(output.script_pubkey().clone()),
+            value: output_value(output.value())?,
+            lock: TransparentLock::Script(Script::from(output.script_pubkey().clone())),
         })
     });
     decoded.collect()
+}
+
+fn pq_output(output: &PqOutputBytes) -> Result<TransparentOutput, DecodeError> {
+    let lock = PqLock {
+        format: output.format(),
+        scheme: output.scheme(),
+        commitment: *output.commitment(),
+    };
+    Ok(TransparentOutput { value: output_value(output.value())?, lock: TransparentLock::Pq(lock) })
+}
+
+fn output_value(value: TransparentOutputValueBytes) -> Result<Zatoshis, DecodeError> {
+    let value = value.to_i64();
+    Zatoshis::from_nonnegative_i64(value).map_err(|_| DecodeError::OutputValue(value))
 }
 
 /// `value_balance` = Σ `vpub_new` − Σ `vpub_old` (protocol.pdf#joinsplit §3.5)
@@ -456,6 +472,7 @@ mod tests {
     use proptest::{prop_assert, prop_assert_eq};
     use zcash_primitives::block::BlockHeader;
     use zcash_primitives::transaction::{Transaction as Librustzcash, TxVersion};
+    use zcash_transparent::bundle::pq;
 
     use super::*;
     use crate::testing::fixtures::{self, HEIGHTS};
@@ -615,8 +632,10 @@ mod tests {
     /// - coinbase = its coinbase bundle (no null prevout): block height = the bundle's 7
     /// - payment: each pool = its effect bundle + its value pool delta, fee = what the deltas
     ///   leave (10 000 spent − 9 000 paid + 200 − 50 + 25 − 300 removed by ZIP 233 = 875)
-    /// - refused naming the rule: ZIP 273 post-quantum coins, a delta outside ZIP 248's registry
-    ///   or the money supply, a coinbase spending an input
+    /// - ZIP 273: its post-quantum input after its legacy one, its post-quantum output (3 000)
+    ///   after its legacy one (6 000) = outpoint index 1
+    /// - refused naming the rule: a delta outside ZIP 248's registry, a value outside the money
+    ///   supply, a coinbase spending an input of either kind
     #[test]
     fn a_v7_block_decodes_by_its_bundles_and_value_pool_deltas() {
         use zcash_primitives::transaction::bytes::{
@@ -624,7 +643,6 @@ mod tests {
             TransparentInputEffectingBytes, TransparentOutputValueBytes, V7EffectBundleBytes,
             V7SaplingBundleBytes, ValuePoolDeltaBytes,
         };
-        use zcash_transparent::bundle::pq;
         use zingod_primitives::types::{BlockCommitments, EquihashSolution, Fee, MerkleRoot};
 
         let nu8 = u32::from(BranchId::Nu8);
@@ -648,12 +666,16 @@ mod tests {
         };
         let spent = OutPoint::new([0xaa; 32], 1);
         let input = TransparentInputEffectingBytes::from_parts((&spent).into(), u32::MAX);
-        let pq_output = PqOutputBytes::from_parts(
-            TransparentOutputValueBytes::from_i64(9_000),
-            pq::Format::V0,
-            pq::Scheme::BONSAI,
-            pq::Commitment::from_bytes([0xcc; 32]),
-        );
+        let pq_spent = OutPoint::new([0xbb; 32], 2);
+        let pq_input = TransparentInputEffectingBytes::from_parts((&pq_spent).into(), u32::MAX);
+        let pq_output = |zats: i64| {
+            PqOutputBytes::from_parts(
+                TransparentOutputValueBytes::from_i64(zats),
+                pq::Format::V0,
+                pq::Scheme::BONSAI,
+                pq::Commitment::from_bytes([0xcc; 32]),
+            )
+        };
         let transparent = |inputs, outputs, pq_inputs, pq_outputs| {
             let effects =
                 TransparentEffectsBytes::from_parts(inputs, outputs, pq_inputs, pq_outputs, 0);
@@ -719,7 +741,12 @@ mod tests {
         let payment = written(
             &payment_deltas,
             vec![
-                transparent(vec![input.clone()], vec![output(9_000)], vec![], vec![]),
+                transparent(
+                    vec![input.clone()],
+                    vec![output(6_000)],
+                    vec![pq_input.clone()],
+                    vec![pq_output(3_000)],
+                ),
                 sapling,
                 orchard,
                 ironwood,
@@ -752,7 +779,15 @@ mod tests {
         };
         let paid = |zats: u64| TransparentOutput {
             value: Zatoshis::from_u64(zats).expect("in supply"),
-            script: script.clone(),
+            lock: TransparentLock::Script(script.clone()),
+        };
+        let pq_paid = TransparentOutput {
+            value: Zatoshis::from_u64(3_000).expect("in supply"),
+            lock: TransparentLock::Pq(PqLock {
+                format: pq::Format::V0,
+                scheme: pq::Scheme::BONSAI,
+                commitment: pq::Commitment::from_bytes([0xcc; 32]),
+            }),
         };
         let zats = |zats: i64| ZatBalance::from_i64(zats).expect("in supply");
         let expected = [
@@ -761,6 +796,7 @@ mod tests {
                 transparent: TransparentData {
                     coinbase: true,
                     inputs: vec![],
+                    pq_inputs: vec![],
                     outputs: vec![paid(1_375)],
                 },
                 sprout: SproutData::default(),
@@ -774,7 +810,8 @@ mod tests {
                 transparent: TransparentData {
                     coinbase: false,
                     inputs: vec![spent.clone()],
-                    outputs: vec![paid(9_000)],
+                    pq_inputs: vec![pq_spent.clone()],
+                    outputs: vec![paid(6_000), pq_paid],
                 },
                 sprout: SproutData::default(),
                 sapling: SaplingData {
@@ -798,18 +835,19 @@ mod tests {
         let fee = Fee::Paid(Zatoshis::from_u64(875).expect("in supply"));
         assert_eq!(fees, [Ok(Fee::Coinbase), Ok(fee)], "payment: −its fee delta");
 
-        let pq_paid = || transparent(vec![], vec![], vec![], vec![pq_output.clone()]);
-        let pq_spent = || transparent(vec![], vec![output(9_000)], vec![input.clone()], vec![]);
+        let over_supply = 21_000_000 * 100_000_000 + 1;
+        let pq_over_supply = || transparent(vec![], vec![], vec![], vec![pq_output(over_supply)]);
         let spending_coinbase =
             || transparent(vec![input.clone()], vec![output(1_375)], vec![], vec![]);
-        let over_supply = 21_000_000 * 100_000_000 + 1;
+        let pq_spending_coinbase =
+            || transparent(vec![], vec![output(1_375)], vec![pq_input.clone()], vec![]);
         #[rustfmt::skip]
         let refused = [
-            ("a PQ output",          written(&[(transparent_id, -9_000)], vec![pq_paid()]),                   "PostQuantumTransparent { inputs: 0, outputs: 1 }"),
-            ("a PQ input",           written(&[(transparent_id, 1_000)], vec![pq_spent()]),                   "PostQuantumTransparent { inputs: 1, outputs: 0 }"),
+            ("a PQ output > supply", written(&[(transparent_id, -over_supply)], vec![pq_over_supply()]),      "OutputValue(2100000000000001)"),
             ("bundle type 7's delta", written(&[(fee_id, -5), (7, 5)], vec![]),                               "UnregisteredBundle { bundle_type: 7, variant: 0 }"),
             ("Orchard delta > supply", written(&[(orchard_id, over_supply)], vec![]),                         "ValueBalance(2100000000000001)"),
             ("a coinbase's input",   written(&[(coinbase_id, 500)], vec![spending_coinbase(), coinbase_bundle()]), "CoinbaseInputs(1)"),
+            ("a coinbase's PQ input", written(&[(coinbase_id, 500)], vec![pq_spending_coinbase(), coinbase_bundle()]), "CoinbaseInputs(1)"),
         ];
         for (case, raw, rejection) in refused {
             let decoded = decode_transaction(&raw).map(|tx| tx.txid);
@@ -910,12 +948,26 @@ mod tests {
             let source_spent: Vec<OutPoint> =
                 transparent.map_or(vec![], |b| b.vin().iter().map(|i| i.prevout().clone()).collect());
             prop_assert_eq!(spent, source_spent, "transparent prevouts, input order");
-            let vout: Vec<(u64, &Script)> =
-                decoded.transparent.outputs.iter().map(|o| (o.value.into_u64(), &o.script)).collect();
-            let source_vout: Vec<(u64, &Script)> = transparent.map_or(vec![], |b| {
-                b.vout().iter().map(|o| (o.value().into_u64(), o.script_pubkey())).collect()
+            let source_pq_spent: Vec<OutPoint> = transparent
+                .map_or(vec![], |b| b.pq_inputs().iter().map(|i| i.prevout().clone()).collect());
+            prop_assert_eq!(&decoded.transparent.pq_inputs, &source_pq_spent, "PQ prevouts");
+            let source_vout = transparent.into_iter().flat_map(|b| b.vout()).map(|o| {
+                TransparentOutput {
+                    value: o.value(),
+                    lock: TransparentLock::Script(o.script_pubkey().clone()),
+                }
             });
-            prop_assert_eq!(vout, source_vout, "transparent outputs, vout order");
+            let source_pq_vout = transparent.into_iter().flat_map(|b| b.pq_outputs()).map(|o| {
+                let lock =
+                    PqLock { format: pq::Format::V0, scheme: o.scheme(), commitment: *o.commitment() };
+                TransparentOutput { value: o.value(), lock: TransparentLock::Pq(lock) }
+            });
+            let source_outputs: Vec<TransparentOutput> = source_vout.chain(source_pq_vout).collect();
+            prop_assert_eq!(
+                &decoded.transparent.outputs,
+                &source_outputs,
+                "transparent outputs, outpoint order (legacy, then PQ)"
+            );
             let removed = -i64::from(ZatBalance::from(tx.zip233_amount()));
             prop_assert_eq!(i64::from(decoded.zip233_delta), removed, "ZIP 233 delta (0 before v7)");
             let sapling = tx.sapling_bundle();

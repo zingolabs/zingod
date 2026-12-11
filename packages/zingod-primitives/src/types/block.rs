@@ -93,7 +93,7 @@ mod tests {
     use crate::types::{
         transaction::{
             OrchardAction, OrchardData, SaplingData, SaplingOutput, TransparentData,
-            TransparentOutput,
+            TransparentLock, TransparentOutput,
         },
         CompactCiphertext, EphemeralKey, NoteCommitment, Nullifier,
     };
@@ -201,9 +201,10 @@ mod tests {
             transparent: TransparentData {
                 coinbase: false,
                 inputs: vec![OutPoint::new([8; 32], 0); 2],
+                pq_inputs: Vec::new(),
                 outputs: vec![TransparentOutput {
                     value: Zatoshis::from_u64(5).expect("in supply"),
-                    script,
+                    lock: TransparentLock::Script(script),
                 }],
             },
             sprout: Default::default(),

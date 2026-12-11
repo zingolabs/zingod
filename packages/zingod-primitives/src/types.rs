@@ -43,8 +43,8 @@ pub use peer_txid::PeerTxId;
 pub use per_pool::PerPool;
 pub use subtree_root::SubtreeRoot;
 pub use transaction::{
-    OrchardAction, OrchardData, SaplingData, SaplingOutput, SaplingSpend, SproutData, Transaction,
-    TransparentData, TransparentOutput,
+    OrchardAction, OrchardData, PqLock, SaplingData, SaplingOutput, SaplingSpend, SproutData,
+    Transaction, TransparentData, TransparentLock, TransparentOutput,
 };
 pub use transaction_location::TransactionLocation;
 pub use tree_root::TreeRoot;
