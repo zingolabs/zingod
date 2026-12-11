@@ -28,6 +28,6 @@ default: minor
 - dependencies: librustzcash NU8 pre-releases (`zcash_primitives` 0.32, `zcash_protocol` 0.12,
   `zcash_transparent` 0.13) from the lazy-decompression fork, `orchard` 0.17 and
   `sapling-crypto` 0.10 pre-releases and `incrementalmerkletree` 0.9.2 from crates.io,
-  zebra-network 18 / zebra-chain 17 from the zebra fork
+  zebra-network 19 / zebra-chain 18 from the zebra fork (8.0.0-rc.0)
 - zingod-peers: a peer answering a transaction request with a different transaction no longer
   ends the request at once; it stays unanswered until the request timeout (zebra-network 18)
