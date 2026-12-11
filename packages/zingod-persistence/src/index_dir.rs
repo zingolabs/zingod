@@ -70,7 +70,7 @@ impl IndexDir {
             Some(_) => fs.open(&path.join(MANIFEST))?.file,
             None => {
                 let creating = fs.open(&path.join(CREATING))?.file;
-                creating.write_all_at(&vec![0; manifest::FILE_LEN], 0)?;
+                creating.write_all_at(&vec![0; identity.file_len()], 0)?;
                 creating.sync_data()?;
                 fs.rename(&path.join(CREATING), &path.join(MANIFEST))?;
                 creating
@@ -104,7 +104,7 @@ impl IndexDir {
     pub(crate) fn commit(&mut self, body: &[u8]) -> io::Result<()> {
         let seq = self.seq + 1;
         let slot = manifest::encode(self.identity, seq, body);
-        self.manifest.write_all_at(&slot, manifest::slot_offset(seq))?;
+        self.manifest.write_all_at(&slot, manifest::slot_offset(self.identity, seq))?;
         self.manifest.sync_data()?;
         self.seq = seq;
         Ok(())
@@ -172,7 +172,8 @@ mod tests {
     use super::*;
     use crate::fs::SimFs;
 
-    const IDENTITY: Identity = Identity { name: "blocks", format: 1, scope: "regtest" };
+    const IDENTITY: Identity =
+        Identity { name: "blocks", format: 1, scope: "regtest", slot: manifest::slot_len(3) };
 
     /// - fresh → commit → reopen reads it back
     /// - commits after a reopen continue the sequence (never over the live slot)
@@ -185,7 +186,7 @@ mod tests {
 
         let mut opened = IndexDir::open(fs.clone(), path, IDENTITY).expect("open fresh");
         assert_eq!(opened.body, None, "fresh: nothing durable");
-        assert_eq!(manifest_len(), manifest::FILE_LEN, "both slots exist before any commit");
+        assert_eq!(manifest_len(), 2 * 98_304, "both slots exist before any commit");
         opened.dir.commit(&[1]).expect("commit");
         drop(opened);
         for (durable, next) in [([1], [2]), ([2], [3])] {
@@ -196,7 +197,7 @@ mod tests {
 
         let reopened = IndexDir::open(fs.clone(), path, IDENTITY).expect("reopen");
         assert_eq!(reopened.body.as_deref(), Some(&[3][..]), "the newest of three commits");
-        assert_eq!(manifest_len(), manifest::FILE_LEN, "every commit overwrote a slot in place");
+        assert_eq!(manifest_len(), 2 * 98_304, "every commit overwrote a slot in place");
     }
 
     #[test]
