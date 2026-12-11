@@ -6,16 +6,23 @@ alias `GetTaddressTxids`).
 
 ## What it stores
 
-Two maps in one [`zingod_persistence`](../zingod-persistence/usage.md) store:
+Three maps in one [`zingod_persistence`](../zingod-persistence/usage.md) store:
 
 ```text
-receives   addr(21) ‖ height u32 BE ‖ txid(32) ‖ vout u32 BE   ->  value_zat u64 LE        scope = addr
-spent      txid(32) ‖ vout u32 BE                              ->  height u32 BE ‖ spending txid(32)
+receives      addr(21) ‖ height u32 BE ‖ txid(32) ‖ vout u32 BE   ->  value_zat u64 LE     scope = addr
+spent         txid(32) ‖ vout u32 BE                              ->  height u32 BE ‖ spending txid(32)
+pq_receives   lock(34) ‖ height u32 BE ‖ txid(32) ‖ vout u32 BE   ->  value_zat u64 LE     scope = lock
 ```
 
-Each block contributes one `receives` row per transparent output and one
-`spent` row per transparent input. Nothing else is written, and nothing is ever
+Each block contributes one `receives` row per legacy transparent output, one
+`pq_receives` row per post-quantum output (ZIP 273) and one `spent` row per
+transparent input of either kind. Nothing else is written, and nothing is ever
 deleted.
+
+A post-quantum output is keyed by its whole lock, `commitment(32) ‖ format ‖ scheme`:
+the same commitment under another scheme is another receiver. Post-quantum
+outputs share the legacy outputs' outpoint index space (they follow them), so
+`spent` covers both and `vout` means the same in both receive maps.
 
 The block itself dictates this shape. A transparent input carries only the
 outpoint it spends, never the address or the value it spends. So the index does
@@ -84,8 +91,10 @@ let balances = reader.balances(&addresses)?;               // Vec<Zatoshis>
 let touched = reader.transactions(&address, start, end)?; // Vec<TxId>, (height, txid) order
 ```
 
-- Queries take librustzcash's `TransparentAddress`. Its `script()` is the exact
-  locking script the rows were stored under.
+- Queries take anything that converts to a `Receiver`: librustzcash's
+  `TransparentAddress` (its `script()` is the exact locking script the rows were
+  stored under), a `zingod_primitives` `PqLock`, or a list of `Receiver`s mixing
+  both, answered in input order under one row budget.
 - `as_of(tip)` hides rows above `tip`: a receive above it is unseen, and a
   spend above it leaves the output unspent. An NFS publication's view can sit above its
   tip during bulk sync.

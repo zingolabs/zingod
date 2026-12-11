@@ -1,8 +1,11 @@
-//! [`AddressKey`]: the identity rows are keyed by, from an address or a locking script
+//! [`AddressKey`], [`PqKey`]: the identity rows are keyed by, from an address, a locking script
+//! or a post-quantum lock
 
 use zcash_transparent::address::TransparentAddress;
+use zingod_primitives::types::PqLock;
 
 pub(super) const HASH160: usize = 20;
+pub(super) const COMMITMENT: usize = 32;
 
 /// Standard form an output's 20 bytes came from
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +88,66 @@ impl From<&TransparentAddress> for AddressKey {
         match *address {
             TransparentAddress::PublicKeyHash(hash) => Self::p2pkh(hash),
             TransparentAddress::ScriptHash(hash) => Self::p2sh(hash),
+        }
+    }
+}
+
+/// ZIP 273 lock as `pq_receives` keys it: `[commitment][format][scheme]`, the whole lock
+///
+/// - commitment first: `pq_receives` scope filter shards on the key's first 8 bytes (must be
+///   uniform)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PqKey {
+    pub(super) commitment: [u8; COMMITMENT],
+    pub(super) format: u8,
+    pub(super) scheme: u8,
+}
+
+impl PqKey {
+    pub(crate) const LEN: usize = COMMITMENT + 2;
+}
+
+impl From<&PqLock> for PqKey {
+    fn from(lock: &PqLock) -> Self {
+        Self {
+            commitment: *lock.commitment.as_bytes(),
+            format: lock.format.to_byte(),
+            scheme: lock.scheme.to_byte(),
+        }
+    }
+}
+
+/// Whose receives a query asks for: a legacy address, or a ZIP 273 post-quantum lock
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receiver {
+    Address(TransparentAddress),
+    Pq(PqLock),
+}
+
+impl From<TransparentAddress> for Receiver {
+    fn from(address: TransparentAddress) -> Self {
+        Self::Address(address)
+    }
+}
+
+impl From<PqLock> for Receiver {
+    fn from(lock: PqLock) -> Self {
+        Self::Pq(lock)
+    }
+}
+
+/// [`Receiver`] as stored: which map, under which key
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiverKey {
+    Address(AddressKey),
+    Pq(PqKey),
+}
+
+impl From<Receiver> for ReceiverKey {
+    fn from(receiver: Receiver) -> Self {
+        match receiver {
+            Receiver::Address(address) => Self::Address(AddressKey::from(&address)),
+            Receiver::Pq(lock) => Self::Pq(PqKey::from(&lock)),
         }
     }
 }

@@ -34,7 +34,7 @@ pub(crate) enum ParseError {
 pub(crate) fn block_hash<'de, D: Deserializer<'de>>(hex: D) -> Result<BlockHash, D::Error> {
     let hex = String::deserialize(hex)?;
     let invalid = || D::Error::custom(format!("not a block hash (64 hex digits): {hex:.64}"));
-    BlockHash::from_hex(&hex).ok_or_else(invalid)
+    BlockHash::from_hex(&hex).map_err(|_| invalid())
 }
 
 /// 64 hex digits, display order
@@ -44,7 +44,7 @@ pub(crate) fn txid<'de, D: Deserializer<'de>>(hex: D) -> Result<TxId, D::Error> 
 
 fn txid_hex<E: serde::de::Error>(hex: &str) -> Result<TxId, E> {
     let invalid = || E::custom(format!("not a txid (64 hex digits): {hex:.64}"));
-    TxId::from_hex(hex).ok_or_else(invalid)
+    TxId::from_hex(hex).map_err(|_| invalid())
 }
 
 /// Hex-string `result` decoded straight off the body: one SIMD pass into an exact-size buffer
@@ -319,6 +319,7 @@ mod tests {
             "upgrades": {
                 "76b809bb": { "name": "Sapling", "activationheight": 419_200, "status": "active" },
                 "c2d6d0b4": { "name": "NU5", "activationheight": 1_687_104, "status": "?" },
+                "42e13092": { "name": "NU8", "activationheight": 4_000_000, "status": "pending" },
                 "deadbeef": { "name": "NU9", "activationheight": "unread", "status": "pending" },
             },
             "consensus": { "chaintip": "c2d6d0b4", "nextblock": "deadbeef" },
@@ -330,11 +331,17 @@ mod tests {
         let tip = BlockRef { hash: BlockHash(reversed_asymmetric()), height: height(3_451_543) };
         assert_eq!(parsed.tip, tip, "tip: bestblockhash reversed, blocks");
         assert_eq!(parsed.estimated_height, height(3_451_544), "estimatedheight");
-        let known = [(BranchId::Sapling, height(419_200)), (BranchId::Nu5, height(1_687_104))];
+        let known = [
+            (BranchId::Sapling, height(419_200)),
+            (BranchId::Nu5, height(1_687_104)),
+            (BranchId::Nu8, height(4_000_000)),
+        ];
         assert_eq!(
             parsed.activations, known,
-            "protocol order, NU9 (unknown to this build) skipped"
+            "protocol order (NU8 by its ZIP 280 branch id), NU9 (unknown to this build) skipped"
         );
+        let schedule = parsed.schedule().expect("ordered, Sapling listed");
+        assert_eq!(schedule.nu8, Some(height(4_000_000)), "the schedule Zingod serves on");
     }
 
     #[test]

@@ -6,11 +6,10 @@
 
 use std::sync::Arc;
 
-use zcash_primitives::transaction::{CompressedTransaction, DecompressionError};
 use zcash_protocol::{BlockHash, TxId};
 use zebra_chain::block::{self, Block, CountedHeader};
 use zebra_chain::serialization::{SerializationError, ZcashDeserialize, ZcashSerialize};
-use zebra_chain::transaction::{self, AuthDigest, UnminedTx, UnminedTxId, WtxId};
+use zebra_chain::transaction::{self, AuthDigest, Transaction, UnminedTx, UnminedTxId, WtxId};
 use zingod_primitives::types::PeerTxId;
 
 /// Bytes zebra would not accept off the wire as one transaction
@@ -19,7 +18,7 @@ pub enum WireError {
     #[error("transaction bytes: {0}")]
     Parse(#[from] SerializationError),
     #[error("transaction points: {0}")]
-    Points(#[from] DecompressionError),
+    Points(#[source] zebra_chain::Error),
     #[error("{0} trailing bytes after the transaction")]
     Trailing(usize),
 }
@@ -59,15 +58,18 @@ pub(crate) fn transaction_bytes(tx: &UnminedTx) -> Vec<u8> {
     to_vec(tx.transaction.as_ref())
 }
 
-/// Raw bytes → zebra's unmined transaction, id computed from them (zebra's own parse-time
-/// checks and point rules applied)
+/// Raw bytes → zebra's unmined transaction, id computed from them
+///
+/// - zebra's parse leaves points compressed: `decompress()` = the point rules its codec runs on
+///   a peer's `tx` (a push refused here never reaches a peer that would drop us for it)
 pub(crate) fn unmined_tx(raw: &[u8]) -> Result<UnminedTx, WireError> {
     let mut reader = raw;
-    let parsed = CompressedTransaction::zcash_deserialize(&mut reader)?;
+    let parsed = Transaction::zcash_deserialize(&mut reader)?;
     if !reader.is_empty() {
         return Err(WireError::Trailing(reader.len()));
     }
-    Ok(UnminedTx::try_from(Arc::new(parsed))?)
+    parsed.decompress().map_err(WireError::Points)?;
+    Ok(UnminedTx::from(Arc::new(parsed)))
 }
 
 fn to_vec(value: &impl ZcashSerialize) -> Vec<u8> {
@@ -125,6 +127,31 @@ mod tests {
             }
         }
         assert!(witnessed > 0, "a v5 transaction exercised the witnessed id: {witnessed}");
+    }
+
+    /// Mainnet 419,201 (first Sapling outputs in the vectors): one output's `cv` overwritten
+    /// with `ff..` (no canonical Jubjub encoding)
+    ///
+    /// - bytes still parse (zebra's parse decompresses nothing), refused as `Points`
+    /// - same transaction untouched = accepted
+    #[test]
+    fn a_transaction_with_a_point_off_the_curve_is_refused_at_the_wire() {
+        let vector = zebra_test::vectors::BLOCK_MAINNET_419201_BYTES.as_slice();
+        let block = Block::zcash_deserialize(vector).expect("mainnet vector");
+        let shielded = block.transactions.iter().find(|tx| tx.sapling_outputs().next().is_some());
+        let tx = shielded.expect("a Sapling output in block 419,201");
+        let cv = *tx.sapling_outputs().next().expect("found above").cv;
+        let good = to_vec(tx.as_ref());
+        let at = good.windows(32).position(|window| window == cv).expect("cv in its tx");
+        let mut bad = good.clone();
+        bad[at..at + 32].copy_from_slice(&[0xff; 32]);
+
+        let parsed = Transaction::zcash_deserialize(bad.as_slice()).map(|tx| tx.hash());
+        let (accepted, refused) = (unmined_tx(&good), unmined_tx(&bad));
+
+        assert!(parsed.is_ok(), "bad cv parses (points left compressed): {parsed:?}");
+        assert!(accepted.is_ok(), "untouched: {accepted:?}");
+        assert!(matches!(refused, Err(WireError::Points(_))), "cv = ff..: {refused:?}");
     }
 
     proptest! {

@@ -187,6 +187,7 @@ mod tests {
     }
 
     /// Spacing, averaging window and testnet's minimum-difficulty gap switch at Blossom and NU7
+    /// (NU8 changes none: ZIP 280)
     #[test]
     fn spacing_window_and_minimum_difficulty_gap_switch_at_blossom_and_nu7() {
         #[derive(Debug, PartialEq)]
@@ -203,6 +204,7 @@ mod tests {
         let expect =
             |spacing, window, min_difficulty_gap| Rules { spacing, window, min_difficulty_gap };
         let regtest_nu7 = Params::regtest(LocalNetwork { nu7: Some(h(10)), ..all_at(h(1)) });
+        let nu8 = LocalNetwork { nu7: Some(h(10)), nu8: Some(h(20)), ..all_at(h(1)) };
         #[rustfmt::skip]
         let cases = [
             // (network, params,           height,    expect(spacing s, window, min-difficulty gap s))
@@ -216,6 +218,7 @@ mod tests {
             ("testnet", Params::testnet(), 4_465_025, expect(75,  17,  Some(450))),
             ("testnet", Params::testnet(), 4_465_026, expect(25,  102, Some(450))),
             ("regtest", regtest_nu7,       10,        expect(25,  102, None)),
+            ("regtest", Params::regtest(nu8), 20,     expect(25,  102, None)),
         ];
         for (network, params, height, expected) in cases {
             assert_eq!(rules(params, height), expected, "{network} at {height}");

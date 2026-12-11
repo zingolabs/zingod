@@ -6,6 +6,7 @@ mod reader;
 mod serve;
 mod writer;
 
+pub use address::Receiver;
 pub use reader::TransparentAddressReader;
 pub use serve::{AddressUtxo, ServeError, DEFAULT_MAX_ADDRESS_ROWS};
 pub use writer::{fold, TransparentAddressIndexWriter};
@@ -14,12 +15,12 @@ use zcash_protocol::consensus::NetworkType;
 use zingod_persistence::{MapTable, Schema, Tables};
 use zingod_sync::IndexKind;
 
-use address::AddressKey;
-use layout::{RECEIVE_KEY, RECEIVE_VALUE, SPEND, SPENT_KEY};
+use address::{AddressKey, PqKey};
+use layout::{PQ_RECEIVE_KEY, RECEIVE_KEY, RECEIVE_VALUE, SPEND, SPENT_KEY};
 
-const FORMAT: u16 = 1;
+const FORMAT: u16 = 2;
 
-const TABLES: Tables = Tables::new(&[], &[RECEIVES, SPENT]);
+const TABLES: Tables = Tables::new(&[], &[RECEIVES, SPENT, PQ_RECEIVES]);
 
 /// Store layout on `network` (`zingod` opens and verifies by it)
 pub const fn schema(network: NetworkType) -> Schema {
@@ -33,3 +34,5 @@ pub const WRITE_BUFFER: std::num::NonZeroUsize =
 const RECEIVES: MapTable =
     MapTable::scoped(0, "receives", RECEIVE_KEY, RECEIVE_VALUE, AddressKey::LEN);
 const SPENT: MapTable = MapTable::point(1, "spent", SPENT_KEY, SPEND);
+const PQ_RECEIVES: MapTable =
+    MapTable::scoped(2, "pq_receives", PQ_RECEIVE_KEY, RECEIVE_VALUE, PqKey::LEN);

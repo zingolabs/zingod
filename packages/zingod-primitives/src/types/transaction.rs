@@ -1,13 +1,15 @@
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 use zcash_protocol::{ShieldedPool, TxId};
 use zcash_transparent::address::Script;
-use zcash_transparent::bundle::OutPoint;
+use zcash_transparent::bundle::{pq, OutPoint};
 
 use super::{CompactCiphertext, EphemeralKey, NoteCommitment, Nullifier};
 
 /// - `txid`: pre-v5 = SHA-256d of the bytes, v5+ = ZIP-244 id
 /// - No position (slot = [`Block::transactions`](super::Block::transactions) order, mempool: none)
 /// - `ironwood` = Orchard-shaped, own field (own tree, value balance, compact-block filter)
+/// - `zip233_delta` = v7 `mValuePoolDeltas[6]` (ZIP 233: ≤ 0 = removed from circulation, 0
+///   before v7), same sign as a pool's value balance
 #[derive(Debug, Clone)]
 pub struct Transaction {
     pub txid: TxId,
@@ -16,6 +18,7 @@ pub struct Transaction {
     pub sapling: SaplingData,
     pub orchard: OrchardData,
     pub ironwood: OrchardData,
+    pub zip233_delta: ZatBalance,
 }
 
 impl Transaction {
@@ -25,9 +28,13 @@ impl Transaction {
             size_of::<T>() * items.capacity()
         }
         let transparent = &self.transparent;
-        let scripts: usize =
-            transparent.outputs.iter().map(|output| output.script.0 .0.capacity()).sum();
+        let script = |output: &TransparentOutput| match &output.lock {
+            TransparentLock::Script(script) => script.0 .0.capacity(),
+            TransparentLock::Pq(_) => 0,
+        };
+        let scripts: usize = transparent.outputs.iter().map(script).sum();
         slots(&transparent.inputs)
+            + slots(&transparent.pq_inputs)
             + slots(&transparent.outputs)
             + scripts
             + slots(&self.sapling.spends)
@@ -79,19 +86,48 @@ impl Transaction {
     }
 }
 
-/// - `coinbase`: its one input (null prevout, protocol.pdf §3.11) elided from `inputs`
-/// - `inputs`: each = the outpoint it spends
+/// - `coinbase`: no `inputs` (v1–v6: its one null-prevout input elided, protocol.pdf §3.11;
+///   v7: has none, ZIP 248)
+/// - `inputs`, `pq_inputs`: each = the outpoint it spends (`pq_inputs` = v7's ZIP 273 list, only
+///   those may spend a post-quantum output)
+/// - `outputs`: position = outpoint index (ZIP 273: one index space, v7's post-quantum outputs
+///   after its legacy ones)
 #[derive(Debug, Clone, Default)]
 pub struct TransparentData {
     pub coinbase: bool,
     pub inputs: Vec<OutPoint>,
+    pub pq_inputs: Vec<OutPoint>,
     pub outputs: Vec<TransparentOutput>,
+}
+
+impl TransparentData {
+    /// Every outpoint spent: `inputs`, then `pq_inputs`
+    pub fn spent(&self) -> impl Iterator<Item = &OutPoint> + Clone {
+        self.inputs.iter().chain(&self.pq_inputs)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransparentOutput {
     pub value: Zatoshis,
-    pub script: Script,
+    pub lock: TransparentLock,
+}
+
+/// What an output is locked to: a legacy `scriptPubKey`, or a ZIP 273 post-quantum lock
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransparentLock {
+    Script(Script),
+    Pq(PqLock),
+}
+
+/// ZIP 273 post-quantum output's lock (`commitment` = to the body that may spend it)
+///
+/// - `format`, `scheme`: as written, unassigned bytes included (consensus checks assignment)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PqLock {
+    pub format: pq::Format,
+    pub scheme: pq::Scheme,
+    pub commitment: pq::Commitment,
 }
 
 /// Value only (no compact-format fields)

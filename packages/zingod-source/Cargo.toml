@@ -12,7 +12,6 @@ license.workspace = true
 [dependencies]
 zingod-primitives = { workspace = true }
 metrics = { workspace = true }
-orchard = { workspace = true }
 reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -20,7 +19,7 @@ thiserror = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
-zcash_encoding = "0.5"
+zcash_encoding.workspace = true
 zcash_primitives.workspace = true
 zcash_protocol.workspace = true
 zingod-proto.workspace = true
@@ -28,14 +27,12 @@ tonic = { workspace = true, features = ["tls-aws-lc"] }
 tokio-util.workspace = true
 const-hex.workspace = true
 zcash_transparent.workspace = true
-sapling-crypto = { workspace = true, optional = true }
-redjubjub = { version = "0.9", optional = true }
-nonempty = { version = "0.11", optional = true }
 zcash_script = { workspace = true, optional = true }
+orchard = { workspace = true, optional = true }
 
 [features]
 # `testing::{MockChain, MockValidator}`: regtest chains of real consensus bytes, served over JSON-RPC
-testing = ["dep:sapling-crypto", "dep:redjubjub", "dep:nonempty", "dep:zcash_script"]
+testing = ["dep:zcash_script", "dep:orchard"]
 
 [dev-dependencies]
 proptest.workspace = true

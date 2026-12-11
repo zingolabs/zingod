@@ -93,7 +93,7 @@ mod tests {
     use crate::types::{
         transaction::{
             OrchardAction, OrchardData, SaplingData, SaplingOutput, TransparentData,
-            TransparentOutput,
+            TransparentLock, TransparentOutput,
         },
         CompactCiphertext, EphemeralKey, NoteCommitment, Nullifier,
     };
@@ -126,6 +126,7 @@ mod tests {
             sapling: SaplingData::default(),
             orchard: OrchardData::default(),
             ironwood: OrchardData::default(),
+            zip233_delta: Default::default(),
         }
     }
 
@@ -200,15 +201,17 @@ mod tests {
             transparent: TransparentData {
                 coinbase: false,
                 inputs: vec![OutPoint::new([8; 32], 0); 2],
+                pq_inputs: Vec::new(),
                 outputs: vec![TransparentOutput {
                     value: Zatoshis::from_u64(5).expect("in supply"),
-                    script,
+                    lock: TransparentLock::Script(script),
                 }],
             },
             sprout: Default::default(),
             sapling: SaplingData { outputs: Vec::with_capacity(4), ..SaplingData::default() },
             orchard: OrchardData { actions: vec![action.clone(); 3], ..OrchardData::default() },
             ironwood: OrchardData { actions: vec![action], ..OrchardData::default() },
+            zip233_delta: Default::default(),
         };
         let block = Block::new(header(0, 0x10, 0), vec![tx]);
 

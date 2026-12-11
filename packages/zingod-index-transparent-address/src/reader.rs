@@ -1,4 +1,4 @@
-//! [`TransparentAddressReader`]: typed reads of both maps over any view of them
+//! [`TransparentAddressReader`]: typed reads of the three maps over any view of them
 
 use std::num::NonZeroUsize;
 
@@ -6,15 +6,15 @@ use zcash_protocol::consensus::BlockHeight;
 use zingod_persistence::{MapRead, View};
 
 use crate::{
-    address::AddressKey,
+    address::ReceiverKey,
     layout::{
-        decode_receive, decode_spend, encode_receive_key, encode_spent_key, ReceiveKey, ReceiveRow,
-        Spend, SPENT_KEY,
+        decode_pq_receive, decode_receive, decode_spend, encode_pq_receive_key, encode_receive_key,
+        encode_spent_key, PqReceiveKey, ReceiveKey, Received, Spend, SPENT_KEY,
     },
-    DEFAULT_MAX_ADDRESS_ROWS, RECEIVES, SPENT,
+    DEFAULT_MAX_ADDRESS_ROWS, PQ_RECEIVES, RECEIVES, SPENT,
 };
 
-/// One state of both maps, read as of `tip` (a served tip: rows above it unseen)
+/// One state of the three maps, read as of `tip` (a served tip: rows above it unseen)
 ///
 /// - `max_rows` = receives one request may walk, across all its addresses
 #[derive(Clone)]
@@ -62,48 +62,66 @@ impl<V: View> TransparentAddressReader<V> {
 }
 
 impl<V: MapRead> TransparentAddressReader<V> {
-    /// Receives of `address` from height `start` to the tip, both inclusive, ascending
+    /// Receives of `receiver` from height `start` to the tip, both inclusive, ascending
     ///
     /// - `None` = more than `limit` (walk stops there, never truncates)
     pub(crate) fn receives(
         &self,
-        address: AddressKey,
+        receiver: ReceiverKey,
         start: BlockHeight,
         limit: usize,
-    ) -> Option<Vec<ReceiveRow>> {
+    ) -> Option<Vec<Received>> {
         // start past the tip: nothing held
         let Some(tip) = self.tip.filter(|&tip| start <= tip) else {
             return Some(Vec::new());
         };
         // key-range end, exclusive: the height after the tip
-        let (from, to) = (ReceiveKey::first(address, start), ReceiveKey::first(address, tip + 1));
-        let (from, to) = (encode_receive_key(&from), encode_receive_key(&to));
-        let rows = self.view.map(RECEIVES).range(&from, &to, limit)?;
-        let rows = rows.iter().map(|(key, value)| {
-            let key = key[..].try_into().expect("receives: RECEIVE_KEY-wide keys");
-            decode_receive(key, value[..].try_into().expect("receives: RECEIVE_VALUE-wide values"))
-        });
-        Some(rows.collect())
+        let end = tip + 1;
+        match receiver {
+            ReceiverKey::Address(address) => {
+                let from = encode_receive_key(&ReceiveKey::first(address, start));
+                let to = encode_receive_key(&ReceiveKey::first(address, end));
+                let rows = self.view.map(RECEIVES).range(&from, &to, limit)?;
+                let rows = rows.iter().map(|(key, value)| {
+                    let key = key[..].try_into().expect("receives: RECEIVE_KEY-wide keys");
+                    let value = value[..].try_into().expect("receives: RECEIVE_VALUE-wide values");
+                    decode_receive(key, value).received()
+                });
+                Some(rows.collect())
+            }
+            ReceiverKey::Pq(lock) => {
+                let from = encode_pq_receive_key(&PqReceiveKey::first(lock, start));
+                let to = encode_pq_receive_key(&PqReceiveKey::first(lock, end));
+                let rows = self.view.map(PQ_RECEIVES).range(&from, &to, limit)?;
+                let rows = rows.iter().map(|(key, value)| {
+                    let key = key[..].try_into().expect("pq_receives: PQ_RECEIVE_KEY-wide keys");
+                    let value =
+                        value[..].try_into().expect("pq_receives: RECEIVE_VALUE-wide values");
+                    decode_pq_receive(key, value).received()
+                });
+                Some(rows.collect())
+            }
+        }
     }
 
-    /// Each of `addresses`' [`receives`](Self::receives) from height `start` (inclusive) that
-    /// nothing has spent, in `addresses` order (one batched spend lookup across all of them)
+    /// Each of `receivers`' [`receives`](Self::receives) from height `start` (inclusive) that
+    /// nothing has spent, in `receivers` order (one batched spend lookup across all of them)
     ///
     /// - `limit` = rows across all of them
     pub(crate) fn unspent(
         &self,
-        addresses: &[AddressKey],
+        receivers: &[ReceiverKey],
         start: BlockHeight,
         limit: usize,
-    ) -> Option<Vec<Vec<ReceiveRow>>> {
+    ) -> Option<Vec<Vec<Received>>> {
         let mut left = limit;
-        let mut received: Vec<Vec<ReceiveRow>> = Vec::with_capacity(addresses.len());
-        for &address in addresses {
-            let rows = self.receives(address, start, left)?;
+        let mut received: Vec<Vec<Received>> = Vec::with_capacity(receivers.len());
+        for &receiver in receivers {
+            let rows = self.receives(receiver, start, left)?;
             left -= rows.len();
             received.push(rows);
         }
-        let keys: Vec<ReceiveKey> = received.iter().flatten().map(|row| row.key).collect();
+        let keys: Vec<Received> = received.iter().flatten().copied().collect();
         let mut spends = self.spends_of(&keys).into_iter();
         Some(
             received
@@ -119,9 +137,9 @@ impl<V: MapRead> TransparentAddressReader<V> {
 
     /// What spent each of `received` at or below the tip, in `received` order (one
     /// `map(SPENT).values(..)` batch)
-    pub(crate) fn spends_of(&self, received: &[ReceiveKey]) -> Vec<Option<Spend>> {
+    pub(crate) fn spends_of(&self, received: &[Received]) -> Vec<Option<Spend>> {
         let keys: Vec<[u8; SPENT_KEY]> =
-            received.iter().map(|key| encode_spent_key(&key.txid, key.vout)).collect();
+            received.iter().map(|output| encode_spent_key(&output.txid, output.vout)).collect();
         let keys: Vec<&[u8]> = keys.iter().map(|key| &key[..]).collect();
         let values = self.view.map(SPENT).values(&keys).into_iter();
         let spend = |value: &[u8]| {

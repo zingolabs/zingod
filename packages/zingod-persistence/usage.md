@@ -115,7 +115,7 @@ blocks).
 
 ```text
 <dir>/LOCK              exclusive lock for the life of the store
-<dir>/MANIFEST          two 64 KiB slots: the commit point
+<dir>/MANIFEST          two slots (32 KiB per map, 64 KiB at least): the commit point
 <dir>/<seq>.dat         sequence records back to back       (+ .crc: CRC-32 per 4 KiB page)
 <dir>/<seq>.idx         Variable sequences: u64 end offset per record
 <dir>/<map>/<id>.seg    one immutable sorted segment per commit or merge (+ .crc)

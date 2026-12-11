@@ -102,7 +102,12 @@ fee = Σ transparent inputs − Σ transparent outputs
     + valueBalanceSapling             (§4.13)
     + valueBalanceOrchard             (§4.14)
     + valueBalanceIronwood            (§4.14, ZIP 229)
+    + ZIP 233 delta                   (v7 only, ≤ 0: removed from circulation)
 ```
+
+- A v7 transaction (ZIP 248) states each pool's balance as a value pool delta and its fee
+  as one more; the sum above equals that stated fee for any valid transaction, and is what
+  this fold records (the stated one is not read).
 
 - A coinbase transaction pays no fee (§3.11), so it is `Fee::Coinbase`, never a
   computed sum.
