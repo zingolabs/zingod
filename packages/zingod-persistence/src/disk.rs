@@ -156,7 +156,8 @@ impl Body {
 }
 
 fn identity(schema: &Schema) -> Identity {
-    Identity { name: schema.name(), format: schema.format, scope: schema.scope() }
+    let slot = manifest::slot_len(schema.maps().len());
+    Identity { name: schema.name(), format: schema.format, scope: schema.scope(), slot }
 }
 
 /// Directory a table's files sit in (`a/b` → `a`), `None` = the index directory itself

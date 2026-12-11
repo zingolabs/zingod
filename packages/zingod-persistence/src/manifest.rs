@@ -1,7 +1,7 @@
 //! `MANIFEST`: index's one commit point
 //!
 //! ```text
-//! file = slot 0 ‖ slot 1                     2 × SLOT bytes, zero-filled when created
+//! file = slot 0 ‖ slot 1                     2 × `slot_len(maps)` bytes, zero-filled when created
 //! slot = magic b"ZINGODMS" ‖ format u16 ‖ name_len u8 ‖ scope_len u8 ‖ seq u64 ‖ body_len u32
 //!        ‖ name ‖ scope ‖ body ‖ crc32 ‖ (unused to the slot's end)
 //! ```
@@ -24,28 +24,41 @@ const MAGIC: [u8; 8] = *b"ZINGODMS";
 const HEADER: usize = 24;
 const CRC: usize = 4;
 
-/// Slot capacity (largest body = segment store's lists: [`crate::manifest_fits`] bounds them)
-const SLOT_SHIFT: u32 = 16;
+/// Slot bytes per map table (largest body = the maps' segment lists: [`crate::manifest_fits`]
+/// bounds them)
+const SLOT_PER_MAP: usize = 1 << 15;
 
-pub(crate) const SLOT: usize = 1 << SLOT_SHIFT;
+/// Smallest slot (a schema of <= 2 maps)
+const MIN_SLOT: usize = 1 << 16;
 
-/// [`SLOT`] as a file offset
-const SLOT_LEN: u64 = 1 << SLOT_SHIFT;
-
-/// Both slots
-pub(crate) const FILE_LEN: usize = 2 * SLOT;
+/// Slot capacity of a schema holding `maps` map tables: 32 KiB each, 64 KiB at least
+pub(crate) const fn slot_len(maps: usize) -> usize {
+    let wanted = maps * SLOT_PER_MAP;
+    if wanted < MIN_SLOT {
+        return MIN_SLOT;
+    }
+    wanted
+}
 
 /// What a directory must have been written as (any mismatch refused, never read as torn)
+///
+/// - `slot` = [`slot_len`] of the schema's maps (the file = two of them)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Identity {
     pub(crate) name: &'static str,
     pub(crate) format: u16,
     pub(crate) scope: &'static str,
+    pub(crate) slot: usize,
 }
 
 impl Identity {
     fn len(&self) -> usize {
         self.name.len() + self.scope.len()
+    }
+
+    /// Both slots
+    pub(crate) fn file_len(&self) -> usize {
+        2 * self.slot
     }
 }
 
@@ -81,7 +94,7 @@ pub enum ManifestError {
 }
 
 pub(crate) fn fits(identity: Identity, body: usize) -> bool {
-    HEADER + identity.len() + body + CRC <= SLOT
+    HEADER + identity.len() + body + CRC <= identity.slot
 }
 
 /// Commit `seq`'s slot bytes (written at [`slot_offset`]`(seq)`)
@@ -90,8 +103,9 @@ pub(crate) fn fits(identity: Identity, body: usize) -> bool {
 pub(crate) fn encode(identity: Identity, seq: u64, body: &[u8]) -> Vec<u8> {
     assert!(
         fits(identity, body.len()),
-        "manifest body of {} bytes overflows its {SLOT}-byte slot",
-        body.len()
+        "manifest body of {} bytes overflows its {}-byte slot",
+        body.len(),
+        identity.slot
     );
     let short = |text: &str| u8::try_from(text.len()).expect("name, scope <= 255 B (Schema::new)");
     let mut out = Vec::with_capacity(HEADER + identity.len() + body.len() + CRC);
@@ -100,7 +114,7 @@ pub(crate) fn encode(identity: Identity, seq: u64, body: &[u8]) -> Vec<u8> {
     out.push(short(identity.name));
     out.push(short(identity.scope));
     out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(body.len()).expect("body < SLOT").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(body.len()).expect("body < its slot").to_le_bytes());
     out.extend_from_slice(identity.name.as_bytes());
     out.extend_from_slice(identity.scope.as_bytes());
     out.extend_from_slice(body);
@@ -109,8 +123,8 @@ pub(crate) fn encode(identity: Identity, seq: u64, body: &[u8]) -> Vec<u8> {
 }
 
 /// Commit `seq`'s offset: alternating slots (never over the commit before it)
-pub(crate) fn slot_offset(seq: u64) -> u64 {
-    (seq % 2) * SLOT_LEN
+pub(crate) fn slot_offset(identity: Identity, seq: u64) -> u64 {
+    (seq % 2) * u64::try_from(identity.slot).expect("usize fits u64")
 }
 
 /// - `Unwritten` = all zeros (no commit used it yet)
@@ -169,16 +183,16 @@ fn decode_slot(identity: Identity, slot: &[u8]) -> Result<Slot<'_>, ManifestErro
 ///   - bit rot in the live slot reads as torn too → rollback one commit (CRC can't tell them apart)
 /// - none valid, <= 1 torn → nothing durable yet (first commit interrupted)
 /// - both torn → error (created zeroed + synced first, a crash tears only the slot written)
-/// - other length → error (older layout, file only ever created whole)
+/// - other length → error (older layout or another table count, file only ever created whole)
 pub(crate) fn latest(
     identity: Identity,
     file: &[u8],
 ) -> Result<Option<(u64, &[u8])>, ManifestError> {
-    if file.len() != FILE_LEN {
+    if file.len() != identity.file_len() {
         let len = u64::try_from(file.len()).expect("usize fits u64");
         return Err(ManifestError::Layout { len });
     }
-    let (first, second) = file.split_at(SLOT);
+    let (first, second) = file.split_at(identity.slot);
     let slots = [decode_slot(identity, first)?, decode_slot(identity, second)?];
 
     let mut commits = slots.iter().filter_map(|slot| match slot {
@@ -283,7 +297,16 @@ impl<'a> BodyReader<'a> {
 mod tests {
     use super::*;
 
-    const IDENTITY: Identity = Identity { name: "heights", format: 3, scope: "test" };
+    const SLOT: usize = slot_len(1);
+    const IDENTITY: Identity = Identity { name: "heights", format: 3, scope: "test", slot: SLOT };
+
+    /// 32 KiB per map, never under 64 KiB: one- and two-map files keep their size, a third map
+    /// adds a slot's worth
+    #[test]
+    fn a_slot_holds_32_kib_per_map_and_64_kib_at_least() {
+        let slots = [0, 1, 2, 3, 4].map(slot_len);
+        assert_eq!(slots, [65_536, 65_536, 65_536, 98_304, 131_072]);
+    }
 
     /// Whole file as each slot holds it (`None` = never written)
     fn file(first: Option<Vec<u8>>, second: Option<Vec<u8>>) -> Vec<u8> {
@@ -364,7 +387,8 @@ mod tests {
         let room = SLOT - HEADER - IDENTITY.len() - CRC;
         // (case, read as, file, refused)
         #[rustfmt::skip]
-        let cases: [(&str, Identity, Vec<u8>, String); 7] = [
+        let cases: [(&str, Identity, Vec<u8>, String); 8] = [
+            ("a third map's slots",  Identity { slot: slot_len(3), ..IDENTITY }, committed.clone(), "MANIFEST is 131072 bytes, not this build's two-slot layout: resync the index".into()),
             ("both slots torn",      IDENTITY, file(torn(2, &[2]), torn(1, &[1])),     "MANIFEST checksum mismatch".into()),
             ("both slots overlong",  IDENTITY, file(overlong(), overlong()),           format!("MANIFEST body claims {SLOT} bytes, {room} present")),
             ("older 40-byte layout", IDENTITY, vec![1; 40],                            "MANIFEST is 40 bytes, not this build's two-slot layout: resync the index".into()),
