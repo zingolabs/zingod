@@ -74,9 +74,10 @@ pub(crate) fn admissible(
     let (prepared, tx) =
         decode_prepared(raw).map_err(|cause| Refused::Malformed(cause.to_string()))?;
     valid_in(&prepared, next)?;
-    let values = prevouts(&tx.transparent.inputs);
+    let inputs: Vec<OutPoint> = tx.transparent.spent().cloned().collect();
+    let values = prevouts(&inputs);
     let mut spent = Zatoshis::ZERO;
-    for (at, input) in tx.transparent.inputs.iter().enumerate() {
+    for (at, input) in inputs.iter().enumerate() {
         let txid = TxId::from_bytes(*input.hash());
         let unknown = || Refused::UnknownPrevout { txid, vout: input.n() };
         let value = values.get(at).copied().flatten().ok_or_else(unknown)?;

@@ -8,11 +8,10 @@ use std::num::NonZeroUsize;
 use zcash_protocol::consensus::{BlockHeight, H0};
 use zcash_protocol::value::Zatoshis;
 use zcash_protocol::TxId;
-use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::bundle::OutPoint;
 use zingod_persistence::MapRead;
 
-use crate::{address::AddressKey, TransparentAddressReader};
+use crate::{address::ReceiverKey, Receiver, TransparentAddressReader};
 
 /// - never an empty result (gap-limit walk must tell "no transactions" from "cannot tell")
 /// - transport maps these onto gRPC codes (no transport named in this crate)
@@ -42,28 +41,32 @@ pub struct AddressUtxo {
     pub value: Zatoshis,
 }
 
+fn keys<R: Copy + Into<Receiver>>(receivers: &[R]) -> Vec<ReceiverKey> {
+    receivers.iter().map(|&receiver| ReceiverKey::from(receiver.into())).collect()
+}
+
 impl<V: MapRead> TransparentAddressReader<V> {
     fn too_many(&self) -> ServeError {
         ServeError::TooManyRows { limit: self.max_rows().get() }
     }
 
     /// `GetAddressUtxos`: unspent receives from height `start` (inclusive) to the tip, oldest
-    /// first, per address in `addresses` order (one batched spend lookup across all of them)
-    pub fn utxos_of(
+    /// first, per receiver in `receivers` order (one batched spend lookup across all of them)
+    pub fn utxos_of<R: Copy + Into<Receiver>>(
         &self,
-        addresses: &[TransparentAddress],
+        receivers: &[R],
         start: BlockHeight,
     ) -> Result<Vec<Vec<AddressUtxo>>, ServeError> {
-        let keys: Vec<AddressKey> = addresses.iter().map(AddressKey::from).collect();
-        let unspent =
-            self.unspent(&keys, start, self.max_rows().get()).ok_or_else(|| self.too_many())?;
+        let unspent = self
+            .unspent(&keys(receivers), start, self.max_rows().get())
+            .ok_or_else(|| self.too_many())?;
         Ok(unspent
             .into_iter()
             .map(|rows| {
                 rows.into_iter()
                     .map(|row| AddressUtxo {
-                        outpoint: OutPoint::new(row.key.txid.into(), row.key.vout),
-                        height: row.key.height,
+                        outpoint: OutPoint::new(row.txid.into(), row.vout),
+                        height: row.height,
                         value: row.value,
                     })
                     .collect()
@@ -71,15 +74,17 @@ impl<V: MapRead> TransparentAddressReader<V> {
             .collect())
     }
 
-    /// `GetTaddressBalance`: sum of everything unspent, all of history, per address in
-    /// `addresses` order (one batched spend lookup across all of them)
-    pub fn balances(&self, addresses: &[TransparentAddress]) -> Result<Vec<Zatoshis>, ServeError> {
-        let keys: Vec<AddressKey> = addresses.iter().map(AddressKey::from).collect();
-        self.balances_of(&keys)
+    /// `GetTaddressBalance`: sum of everything unspent, all of history, per receiver in
+    /// `receivers` order (one batched spend lookup across all of them)
+    pub fn balances<R: Copy + Into<Receiver>>(
+        &self,
+        receivers: &[R],
+    ) -> Result<Vec<Zatoshis>, ServeError> {
+        self.balances_of(&keys(receivers))
     }
 
     /// [`balances`](Self::balances) by storage key (reaches the opaque key no address parses to)
-    pub(crate) fn balances_of(&self, keys: &[AddressKey]) -> Result<Vec<Zatoshis>, ServeError> {
+    pub(crate) fn balances_of(&self, keys: &[ReceiverKey]) -> Result<Vec<Zatoshis>, ServeError> {
         self.unspent(keys, H0, self.max_rows().get())
             .ok_or_else(|| self.too_many())?
             .into_iter()
@@ -93,26 +98,25 @@ impl<V: MapRead> TransparentAddressReader<V> {
     }
 
     /// `GetTaddressTransactions`: txids from height `start` to `end`, both inclusive, paying the
-    /// address or spending from it, in (height, txid) order, each once
+    /// receiver or spending from it, in (height, txid) order, each once
     ///
     /// - scanned over all of history, not the range (an in-range spend consumes an output received
     ///   at any earlier height, outpoint = all the block carried)
-    pub fn transactions(
+    pub fn transactions<R: Copy + Into<Receiver>>(
         &self,
-        address: &TransparentAddress,
+        receiver: &R,
         start: BlockHeight,
         end: BlockHeight,
     ) -> Result<Vec<TxId>, ServeError> {
         assert!(start <= end, "range {start}..={end} reversed (ordered at the router)");
 
-        let received = self
-            .receives(address.into(), H0, self.max_rows().get())
-            .ok_or_else(|| self.too_many())?;
-        let keys: Vec<_> = received.iter().map(|row| row.key).collect();
+        let receiver = ReceiverKey::from((*receiver).into());
+        let received =
+            self.receives(receiver, H0, self.max_rows().get()).ok_or_else(|| self.too_many())?;
         let mut found = Vec::new();
-        for (row, spend) in received.iter().zip(self.spends_of(&keys)) {
-            if (start..=end).contains(&row.key.height) {
-                found.push((row.key.height, row.key.txid));
+        for (row, spend) in received.iter().zip(self.spends_of(&received)) {
+            if (start..=end).contains(&row.height) {
+                found.push((row.height, row.txid));
             }
 
             let Some(spend) = spend else {
@@ -136,6 +140,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use zcash_protocol::consensus::NetworkType;
+    use zcash_transparent::address::TransparentAddress;
     use zingod_persistence::{fs::SimFs, Schema, Store};
     use zingod_source::testing::{h, p2pkh, MockChain};
     use zingod_sync::testing::open;

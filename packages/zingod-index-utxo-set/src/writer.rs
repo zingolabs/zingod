@@ -135,7 +135,7 @@ pub(crate) fn fold_run<V: SequenceRead + MapRead>(
         .iter()
         .flat_map(|block| block.transactions())
         .filter(|tx| !tx.transparent.coinbase)
-        .flat_map(|tx| tx.transparent.inputs.iter().cloned())
+        .flat_map(|tx| tx.transparent.spent().cloned())
         .filter(|prevout| !in_run.contains(prevout))
         .collect();
     let values = parent.values(&asked);
@@ -151,7 +151,7 @@ pub(crate) fn fold_run<V: SequenceRead + MapRead>(
         for tx in block.transactions() {
             let mut spent = Zatoshis::ZERO;
             if !tx.transparent.coinbase {
-                for prevout in &tx.transparent.inputs {
+                for prevout in tx.transparent.spent() {
                     let missing = FoldError::MissingPrevout {
                         height,
                         txid: tx.txid,

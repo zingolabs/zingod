@@ -3,6 +3,7 @@ use zcash_protocol::consensus::{BranchId, NetworkUpgrade};
 use zcash_protocol::value::{Zatoshis, MAX_MONEY};
 use zcash_protocol::ShieldedPool;
 use zingod_primitives::sha256d;
+use zingod_primitives::types::TransparentLock;
 
 use super::*;
 use crate::testing::{commitment, nullifier, p2pkh};
@@ -82,7 +83,8 @@ fn every_held_block_is_the_decode_of_its_own_bytes_and_links_to_its_parent() {
         assert_eq!(child.prev_hash, parent.hash, "{height}: prev_hash = parent's hash");
         assert_eq!(height, parent.height + 1, "{height}: parent's height + 1");
     }
-    assert_eq!(chain.tx(two, 0).transparent.outputs[0].script, alice, "coinbase as stated");
+    let paid = &chain.tx(two, 0).transparent.outputs[0].lock;
+    assert_eq!(paid, &TransparentLock::Script(alice), "coinbase as stated");
 }
 
 /// Siblings on one parent at one time still hash apart (header nonce = mint counter)

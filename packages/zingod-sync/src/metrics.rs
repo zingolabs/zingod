@@ -133,7 +133,7 @@ pub(crate) fn handed(block: &Block) {
     metrics::counter!(names::FETCH_BLOCKS_TOTAL).increment(1);
     metrics::counter!(names::FETCH_TRANSACTIONS_TOTAL).increment(total(txs.len()));
     metrics::counter!(names::FETCH_TRANSPARENT_INPUTS_TOTAL)
-        .increment(sum(|tx| tx.transparent.inputs.len()));
+        .increment(sum(|tx| tx.transparent.spent().count()));
     metrics::counter!(names::FETCH_TRANSPARENT_OUTPUTS_TOTAL)
         .increment(sum(|tx| tx.transparent.outputs.len()));
     metrics::counter!(names::FETCH_SAPLING_SPENDS_TOTAL)

@@ -80,9 +80,10 @@ rejection is its own `DecodeError` variant.
 - v7 (ZIP 248): pools come from the effect bundles, each pool's value balance from its value
   pool delta, `Transaction::zip233_delta` from the ZIP 233 delta. The coinbase is the
   transaction with a coinbase bundle, and the block's height is that bundle's.
-- Refused, since no index represents them: `PostQuantumTransparent` (ZIP 273 inputs or
-  outputs), `UnregisteredBundle` (a value pool delta outside ZIP 248's registry, which would
-  shift the fee), `CoinbaseInputs`.
+- ZIP 273: post-quantum inputs are `TransparentData::pq_inputs`; post-quantum outputs follow
+  the legacy ones in `outputs`, so a position there is the outpoint index.
+- Refused: `UnregisteredBundle` (a value pool delta outside ZIP 248's registry, which would
+  shift the fee), `CoinbaseInputs` (a coinbase spending an input of either kind).
 - `prepare_transaction` reads the txid, expiry and branch id only, so it accepts what the
   others refuse above: submission still relays such a transaction.
 

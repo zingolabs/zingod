@@ -139,7 +139,7 @@ impl Ledger {
         let coinbase = tx.transparent.coinbase;
         let withdraws = i64::from(tx.sprout.value_balance) > 0
             || ShieldedPool::ALL.into_iter().any(|pool| i64::from(tx.value_balance(pool)) > 0);
-        let spends = !tx.transparent.inputs.is_empty() || !tx.sapling.spends.is_empty();
+        let spends = tx.transparent.spent().next().is_some() || !tx.sapling.spends.is_empty();
         if coinbase && (spends || withdraws) {
             return Err(Refused::CoinbaseSpends);
         }
@@ -149,7 +149,7 @@ impl Ledger {
 
         let mut spent = Zatoshis::ZERO;
         let mut inputs = HashSet::new();
-        for prevout in &tx.transparent.inputs {
+        for prevout in tx.transparent.spent() {
             let value = self.unspent.get(prevout).filter(|_| inputs.insert(prevout));
             let value = value.ok_or_else(|| Refused::Unspent(prevout.clone()))?;
             spent = (spent + *value).ok_or(Refused::PastSupply)?;
@@ -178,7 +178,7 @@ impl Ledger {
 
         self.txids.insert(txid);
         self.nullifiers.extend(revealed);
-        for prevout in &tx.transparent.inputs {
+        for prevout in tx.transparent.spent() {
             self.unspent.remove(prevout);
         }
         self.sprout = sprout;
