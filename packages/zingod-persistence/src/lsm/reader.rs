@@ -5,7 +5,7 @@
 //! - `deletes()` table: a key's tombstone in any segment = absent, whatever the order
 //!   (insert-once / remove-once: at most one value + one tombstone exist)
 
-use std::{ops::Range, sync::Arc};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use rayon::prelude::*;
@@ -65,6 +65,29 @@ fn coalesced(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
     merged
 }
 
+/// `file`'s slots holding `start <= key < end`, ascending
+fn slots<'a>(
+    file: &'a SegmentFile,
+    start: &[u8],
+    end: &'a [u8],
+) -> impl Iterator<Item = usize> + 'a {
+    (file.seek(start)..file.records()).take_while(move |&slot| file.key(slot) < end)
+}
+
+/// Rows read across segments → the live ones, key order (a key's tombstone cancels its value)
+fn live(mut rows: Vec<(Bytes, Option<Bytes>)>) -> Vec<(Bytes, Bytes)> {
+    rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let mut found = Vec::new();
+    for held in rows.chunk_by(|(a, _), (b, _)| a == b) {
+        match held {
+            [(key, Some(value))] => found.push((key.clone(), value.clone())),
+            [(_, None)] | [(_, Some(_)), (_, None)] | [(_, None), (_, Some(_))] => {}
+            many => panic!("a key held {} times across durable segments", many.len()),
+        }
+    }
+    found
+}
+
 impl SegmentsView {
     /// Every listed segment mapped (lengths only, pages checked on touch)
     pub(crate) fn open(dir: &SegmentDir, shape: Shape, listed: &[SegmentMeta]) -> Result<Self> {
@@ -99,36 +122,51 @@ impl SegmentsView {
         limit: usize,
     ) -> Option<Vec<(Bytes, Bytes)>> {
         let mut rows = Vec::new();
-        for (file, slot) in self.scan(start, end) {
-            // no tombstones: every row read is one answered
-            if !self.shape.deletes && rows.len() == limit {
-                return None;
-            }
-            rows.push(file.entry(slot));
-        }
-        rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        let mut found = Vec::new();
-        for held in rows.chunk_by(|(a, _), (b, _)| a == b) {
-            match held {
-                [(key, Some(value))] => found.push((key.clone(), value.clone())),
-                [(_, None)] | [(_, Some(_)), (_, None)] | [(_, None), (_, Some(_))] => {}
-                many => panic!("a key held {} times across durable segments", many.len()),
+        for file in self.candidates(start, end) {
+            for slot in slots(file, start, end) {
+                // no tombstones: every row read is one answered
+                if !self.shape.deletes && rows.len() == limit {
+                    return None;
+                }
+                rows.push(file.entry(slot));
             }
         }
+        let found = live(rows);
         (found.len() <= limit).then_some(found)
     }
 
-    /// Every candidate segment's rows in `start..end`, `(file, slot)`
-    fn scan<'a>(
-        &'a self,
-        start: &'a [u8],
-        end: &'a [u8],
-    ) -> impl Iterator<Item = (&'a SegmentFile, usize)> {
-        self.candidates(start, end).flat_map(move |file| {
-            (file.seek(start)..file.records())
-                .take_while(move |&slot| file.key(slot) < end)
-                .map(move |slot| (file.as_ref(), slot))
-        })
+    /// First live rows of `start..end` in key order, at most `limit`, + the key to resume from
+    ///
+    /// - `Some(next)` = every live row below `next` returned (the rest: `start = next`)
+    /// - each segment read to row `limit + 1` (cost bounded by `limit` × segments, not the range)
+    pub(crate) fn page(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: NonZeroUsize,
+    ) -> (Vec<(Bytes, Bytes)>, Option<Bytes>) {
+        let mut rows = Vec::new();
+        // lowest key a segment was cut at: below it every segment's rows are in `rows`
+        let mut cut: Option<Bytes> = None;
+        for file in self.candidates(start, end) {
+            let mut slots = slots(file, start, end);
+            rows.extend(slots.by_ref().take(limit.get()).map(|slot| file.entry(slot)));
+            let Some(unread) = slots.next() else { continue };
+            let unread = file.entry(unread).0;
+            if cut.as_ref().is_none_or(|lowest| unread < *lowest) {
+                cut = Some(unread);
+            }
+        }
+        if let Some(cut) = &cut {
+            rows.retain(|(key, _)| key < cut);
+        }
+        let mut found = live(rows);
+        let next = match found.get(limit.get()) {
+            Some((over, _)) => Some(over.clone()),
+            None => cut,
+        };
+        found.truncate(limit.get());
+        (found, next)
     }
 
     /// Segments a `start..end` scan reads: those whose filter may hold a shared filtered prefix

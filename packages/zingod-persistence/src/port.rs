@@ -123,6 +123,16 @@ pub trait MapRead: View {
         limit: usize,
     ) -> Option<Vec<(Bytes, Bytes)>>;
 
+    /// First `(key, value)` rows of `start <= key < end` in key order, at most `limit`, + the key
+    /// to resume from (`Some(next)` = every row below `next` returned, the rest: `start = next`)
+    fn page(
+        &self,
+        table: MapId,
+        start: &[u8],
+        end: &[u8],
+        limit: NonZeroUsize,
+    ) -> (Vec<(Bytes, Bytes)>, Option<Bytes>);
+
     /// `table`'s reads (panics: not in [`View::schema`])
     fn map(&self, table: MapTable) -> MapView<'_, Self>
     where
@@ -186,6 +196,17 @@ impl<V: MapRead> MapView<'_, V> {
     /// `(key, value)` for `start <= key < end`, in key order (`None` = more than `limit`)
     pub fn range(&self, start: &[u8], end: &[u8], limit: usize) -> Option<Vec<(Bytes, Bytes)>> {
         self.view.range(self.table, start, end, limit)
+    }
+
+    /// First rows of `start <= key < end` in key order, at most `limit`, + the key to resume from
+    /// (`Some(next)` = every row below `next` returned, the rest: `start = next`)
+    pub fn page(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: NonZeroUsize,
+    ) -> (Vec<(Bytes, Bytes)>, Option<Bytes>) {
+        self.view.page(self.table, start, end, limit)
     }
 }
 

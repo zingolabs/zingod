@@ -479,6 +479,16 @@ impl MapRead for DiskView {
     ) -> Option<Vec<(Bytes, Bytes)>> {
         self.map_segments(table).range(start, end, limit)
     }
+
+    fn page(
+        &self,
+        table: MapId,
+        start: &[u8],
+        end: &[u8],
+        limit: NonZeroUsize,
+    ) -> (Vec<(Bytes, Bytes)>, Option<Bytes>) {
+        self.map_segments(table).page(start, end, limit)
+    }
 }
 
 #[cfg(test)]

@@ -409,8 +409,8 @@ impl Model {
         assert_lookups(probed, &asked, &format!("{label}: probed issued + never issued"));
     }
 
-    /// `range` at every limit around the answer's size + `limit`: over the limit = `None`, never a
-    /// truncated answer
+    /// - `range` at every limit around the answer's size + `limit`: over = `None`, never truncated
+    /// - `page`s of 1, 3 and `limit` rows chained by their resume key = the same rows
     pub(super) fn assert_scans(
         &self,
         view: &impl MapRead,
@@ -433,6 +433,21 @@ impl Model {
                     want.map(|want| want.len())
                 ),
             }
+        }
+        for rows_a_page in [1, 3, usize::from(limit).max(1)] {
+            let rows_a_page = NonZeroUsize::new(rows_a_page).expect("at least 1");
+            let what = format!("{label}: {range:?} in pages of {rows_a_page} (holds {len})");
+            let mut paged = Vec::new();
+            let mut start = Bytes::copy_from_slice(range.start.as_ref());
+            loop {
+                let (rows, next) = view.map(SCANNED).page(&start, range.end.as_ref(), rows_a_page);
+                assert!(rows.len() <= rows_a_page.get(), "{what}: a page of {}", rows.len());
+                paged.extend(scanned_rows(rows));
+                let Some(next) = next else { break };
+                assert!(next > start, "{what}: resumes at {next:?}, not past {start:?}");
+                start = next;
+            }
+            assert_same(&paged, &held, &what);
         }
     }
 }
