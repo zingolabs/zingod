@@ -40,11 +40,14 @@ default: minor
   transaction-local ZIP 248 consensus rule decidable without curve arithmetic (bundle
   registry, required effecting and authorizing data, coinbase restrictions, delta signs and
   ranges, deltas summing to zero, duplicate or null prevouts, undefined post-quantum
-  schemes), a block with a second coinbase, and a v4 transaction with a nonzero Sapling
-  balance and no Sapling spends or outputs. Such a block does not decode, so nothing past it
-  is indexed, and
-  `GetMempoolTx` answers `INTERNAL` while a trusted validator's mempool holds such a
-  transaction; `SendTransaction` refuses one as malformed and relays nothing
+  schemes), a block with a second coinbase, a v4 transaction with a nonzero Sapling
+  balance and no Sapling spends or outputs, and a transaction whose expiry height is above
+  ZIP 203's 499,999,999. Such a block does not decode, so nothing past it
+  is indexed; such a transaction in a trusted validator's mempool is logged and never
+  served; `SendTransaction` refuses one as malformed and relays nothing
+- the mempool holds each transaction decoded: a trusted validator's listed transaction whose
+  bytes do not decode, or are another transaction's, is not held, so `GetMempoolTx` no longer
+  answers `INTERNAL` for one
 - zingod-persistence: a manifest slot is 32 KiB per map table, 64 KiB at least, so an index of
   three maps fits at the default fanout; one- and two-map indexes keep their files
 - dependencies: librustzcash NU8 pre-releases (`zcash_primitives` 0.32, `zcash_protocol` 0.12,

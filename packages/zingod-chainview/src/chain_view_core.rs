@@ -7,7 +7,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
 use imbl::{OrdMap, OrdSet, Vector};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -18,13 +17,13 @@ use zingod_header_chain::HeaderChainSnapshot;
 use zingod_primitives::types::{Announced, BlockRef, FinalityDepth, PeerTxId};
 use zingod_traffic::{Health, TrustedValidatorId};
 
-use crate::chain_view_snapshot::{ChainViewSnapshot, Sighting};
+use crate::chain_view_snapshot::{ChainViewSnapshot, Sighting, Unmined};
 use crate::observation_merge::{Reading, Sighted, TrustedValidatorReport};
 use crate::telemetry;
 use crate::trusted_validators::TrustedValidatorMeta;
 
 /// One id the peer quorum admits, not yet admitted here (`raw` = its bytes when held already)
-pub(crate) type Candidate = (PeerTxId, Option<Bytes>);
+pub(crate) type Candidate = (PeerTxId, Option<Unmined>);
 
 /// One merge's effect: `Settle` = alarms, drops, publish
 enum Change {
@@ -151,7 +150,7 @@ impl ChainViewCore {
             let candidates = state.listings.admitted().into_iter().filter_map(|id| {
                 match state.mempool.get(&id.txid) {
                     Some(sighting) if sighting.quorum() => None,
-                    Some(sighting) => Some((id, Some(sighting.raw().clone()))),
+                    Some(sighting) => Some((id, Some(sighting.transaction().clone()))),
                     None => Some((id, None)),
                 }
             });
@@ -160,15 +159,15 @@ impl ChainViewCore {
     }
 
     /// Candidates that passed our checks (`admission.rs`), each still admitted by the quorum now
-    pub(crate) fn admit_by_quorum(&self, admitted: Vec<(PeerTxId, Bytes, Zatoshis)>) {
+    pub(crate) fn admit_by_quorum(&self, admitted: Vec<(PeerTxId, Unmined, Zatoshis)>) {
         self.merge(|state| {
             let mut changed = false;
-            for (id, raw, fee) in admitted {
+            for (id, transaction, fee) in admitted {
                 if !state.listings.admits(&id) {
                     continue;
                 }
-                let sighting =
-                    state.mempool.entry(id.txid).or_insert_with(|| Sighting::priced(raw, fee));
+                let priced = || Sighting::priced(transaction, fee);
+                let sighting = state.mempool.entry(id.txid).or_insert_with(priced);
                 sighting.listed_fee(fee);
                 changed |= sighting.set_quorum(true);
             }
@@ -221,11 +220,12 @@ impl ChainViewCore {
     }
 
     /// Relayed by us → served before it propagates
-    pub(crate) fn mark_ours(&self, txid: TxId, raw: Bytes) {
+    pub(crate) fn mark_ours(&self, transaction: Unmined) {
         self.merge(|state| {
+            let txid = transaction.txid();
             match state.mempool.get_mut(&txid) {
                 Some(sighting) => sighting.mark_ours(),
-                None => drop(state.mempool.insert(txid, Sighting::relayed(raw))),
+                None => drop(state.mempool.insert(txid, Sighting::relayed(transaction))),
             }
             (Change::Settle, ())
         })
@@ -276,8 +276,8 @@ fn retract(
 ///
 /// - already sighted = untouched (its `imbl` nodes stay shared with the last publish)
 fn sight(mempool: &mut OrdMap<TxId, Sighting>, validator: TrustedValidatorId, sighted: Sighted) {
-    let Sighted { txid, raw, fee } = sighted;
-    match (mempool.get(&txid).map(|sighting| sighting.trusted().contains(validator)), raw) {
+    let Sighted { txid, fetched, fee } = sighted;
+    match (mempool.get(&txid).map(|sighting| sighting.trusted().contains(validator)), fetched) {
         (Some(true), _) => {}
         (Some(false), _) => {
             if let Some(sighting) = mempool.get_mut(&txid) {
@@ -285,8 +285,8 @@ fn sight(mempool: &mut OrdMap<TxId, Sighting>, validator: TrustedValidatorId, si
                 sighting.listed_fee(fee);
             }
         }
-        (None, Some(raw)) => {
-            let mut sighting = Sighting::priced(raw, fee);
+        (None, Some(transaction)) => {
+            let mut sighting = Sighting::priced(transaction, fee);
             sighting.sight(validator);
             mempool.insert(txid, sighting);
         }

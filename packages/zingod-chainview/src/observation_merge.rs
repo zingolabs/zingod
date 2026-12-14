@@ -25,6 +25,7 @@ use zingod_source::{
 use zingod_traffic::{Health, MemberId, Observation, TrafficBalancer, TrustedValidatorId};
 
 use crate::chain_view_core::ChainViewCore;
+use crate::chain_view_snapshot::Unmined;
 
 /// Merges every trusted validator's observations into the view (spawn [`run`](Self::run))
 pub struct ObservationMerge<S> {
@@ -53,11 +54,11 @@ impl<S: ChainDataSource> ObservationMerge<S> {
 
 /// One txid a member listed
 ///
-/// - `raw` = `None` when the view already held it (bytes fetched once, never per member)
+/// - `fetched` = `None` when the view already held it (fetched once, never per member)
 #[derive(Debug, Clone)]
 pub(crate) struct Sighted {
     pub(crate) txid: TxId,
-    pub(crate) raw: Option<Bytes>,
+    pub(crate) fetched: Option<Unmined>,
     pub(crate) fee: Zatoshis,
 }
 
@@ -131,19 +132,32 @@ impl<S: ChainDataSource> ValidatorFollower<'_, S> {
     /// Mempool read (its reading already merged): bytes for what the view lacks, then the listing
     ///
     /// - unfetched = left out (re-listed + re-fetched next poll, never lost)
+    /// - undecodable, or other bytes than the txid listed = left out alike (never held, never served)
     async fn listed(&self, listing: &[MempoolListed]) {
         let sighted =
-            |entry: &MempoolListed, raw| Sighted { txid: entry.txid, raw, fee: entry.fee };
+            |entry: &MempoolListed, fetched| Sighted { txid: entry.txid, fetched, fee: entry.fee };
         let (held, unheld): (Vec<MempoolListed>, Vec<MempoolListed>) =
             listing.iter().partition(|entry| self.core.holds(&entry.txid));
         let mut listed: Vec<Sighted> = held.iter().map(|entry| sighted(entry, None)).collect();
         for (entry, raw) in unheld.iter().zip(self.bytes(&unheld).await) {
-            match raw {
-                Ok(raw) => listed.push(sighted(entry, Some(Bytes::from(raw)))),
+            let (txid, address) = (entry.txid, self.address);
+            let raw = match raw {
+                Ok(raw) => raw,
                 // listed, then mined or evicted before the fetch
                 Err(GetRawMempoolTransactionError::NotFound(txid)) => {
-                    debug!(%txid, "Mempool transaction gone before fetch")
+                    debug!(%txid, "Mempool transaction gone before fetch");
+                    continue;
                 }
+            };
+            match Unmined::decode(Bytes::from(raw)) {
+                Ok(fetched) if fetched.txid() == txid => {
+                    listed.push(sighted(entry, Some(fetched)));
+                }
+                Ok(other) => {
+                    let served = other.txid();
+                    warn!(%txid, %served, address, "Mempool transaction's bytes are another's");
+                }
+                Err(cause) => warn!(%txid, %cause, address, "Mempool transaction undecodable"),
             }
         }
         self.core.apply(self.validator, TrustedValidatorReport::Listed(listed));

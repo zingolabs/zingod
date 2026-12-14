@@ -10,27 +10,26 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::TxId;
+use zingod_primitives::types::Transaction;
 use zingod_source::{
-    decode_prepared, ChainDataSource, FailureMode, NonDomainError, Prepared, QueryError,
-    SendRawTransactionError,
+    ChainDataSource, FailureMode, NonDomainError, QueryError, SendRawTransactionError,
 };
 use zingod_traffic::TrafficBalancer;
 
 use super::policy::{Ended, Entry, Job, Pushed, Seen, Step, SubmitPolicy};
 use crate::admission::{valid_in, NextBlock};
 use crate::chain_view_core::ChainViewCore;
-use crate::chain_view_snapshot::ChainViewSnapshot;
+use crate::chain_view_snapshot::{ChainViewSnapshot, Unmined};
 use crate::error::SubmitError;
 use crate::ports::PeerSource;
 use crate::telemetry;
 
-/// Bytes [`validate`] passed: the only input [`broadcast`] takes (no relay without the checks)
+/// What [`validate`] passed: the only input [`broadcast`] takes (no relay without the checks)
 ///
 /// - `admitted` = a holder's `checkadmission` said yes (`false` = none could judge it)
 #[derive(Debug)]
 pub struct ValidatedTransaction {
-    raw: Vec<u8>,
-    txid: TxId,
+    transaction: Unmined,
     admitted: bool,
 }
 
@@ -42,15 +41,15 @@ pub(crate) async fn validate<S: ChainDataSource>(
     schedule: &LocalNetwork,
     raw: Vec<u8>,
 ) -> Result<ValidatedTransaction, SubmitError> {
-    let (prepared, _) = decode_prepared(&raw).map_err(|malformed| {
+    let transaction = Unmined::decode(Bytes::from(raw)).map_err(|malformed| {
         SubmitError::Rejected(SendRawTransactionError::Malformed(malformed.to_string()))
     })?;
-    precheck(&core.current(), schedule, &prepared).map_err(SubmitError::Rejected)?;
-    let admitted = check(core, balancer, &raw).await.map_err(|refused| {
+    precheck(&core.current(), schedule, transaction.tx()).map_err(SubmitError::Rejected)?;
+    let admitted = check(core, balancer, transaction.raw()).await.map_err(|refused| {
         telemetry::submitted(&Ended::Rejected(refused.clone()), 0);
         SubmitError::Rejected(refused)
     })?;
-    Ok(ValidatedTransaction { raw, txid: prepared.txid, admitted })
+    Ok(ValidatedTransaction { transaction, admitted })
 }
 
 /// Relay job for `validated` → its txid on the first acceptance, else the verdict
@@ -65,14 +64,13 @@ pub(crate) async fn broadcast<S: ChainDataSource>(
     shutdown: &CancellationToken,
     validated: ValidatedTransaction,
 ) -> Result<TxId, SubmitError> {
-    let ValidatedTransaction { raw, txid, admitted } = validated;
+    let ValidatedTransaction { transaction, admitted } = validated;
     let (answer, answered) = oneshot::channel();
     let job = Submission {
         core: Arc::clone(core),
         balancer: balancer.clone(),
         peers: peers.clone(),
-        raw: Bytes::from(raw),
-        txid,
+        transaction,
     };
     let task =
         tokio::spawn(shutdown.clone().run_until_cancelled_owned(job.run(policy, admitted, answer)));
@@ -132,10 +130,10 @@ async fn check<S: ChainDataSource>(
 fn precheck(
     view: &ChainViewSnapshot,
     schedule: &LocalNetwork,
-    prepared: &Prepared,
+    tx: &Transaction,
 ) -> Result<(), SendRawTransactionError> {
     let Some(best) = view.best() else { return Ok(()) };
-    valid_in(prepared, NextBlock::above(best.height, schedule)).map_err(|refused| {
+    valid_in(tx, NextBlock::above(best.height, schedule)).map_err(|refused| {
         SendRawTransactionError::Rejected { code: -25, message: refused.to_string() }
     })
 }
@@ -148,8 +146,7 @@ struct Submission<S> {
     core: Arc<ChainViewCore>,
     balancer: TrafficBalancer<S>,
     peers: Option<Arc<dyn PeerSource>>,
-    raw: Bytes,
-    txid: TxId,
+    transaction: Unmined,
 }
 
 impl<S: ChainDataSource> Submission<S> {
@@ -173,7 +170,8 @@ impl<S: ChainDataSource> Submission<S> {
             match step {
                 Step::Push(entry) => {
                     let outcome = self.push(entry).await;
-                    debug!(txid = %self.txid, ?entry, ?outcome, "Submission pushed");
+                    let txid = self.transaction.txid();
+                    debug!(%txid, ?entry, ?outcome, "Submission pushed");
                     job.pushed(outcome, Instant::now());
                 }
                 Step::Wait(until) => {
@@ -202,7 +200,8 @@ impl<S: ChainDataSource> Submission<S> {
             },
         };
         if let Some(answer) = answer.take() {
-            warn!(txid = %self.txid, attempts, %verdict, "Transaction not accepted");
+            let txid = self.transaction.txid();
+            warn!(%txid, attempts, %verdict, "Transaction not accepted");
             let _ = answer.send(Err(verdict));
         }
     }
@@ -210,8 +209,8 @@ impl<S: ChainDataSource> Submission<S> {
     /// First acceptance: `ours` (servable at once), then the wallet's `Ok`
     fn answer_accepted(&self, answer: &mut Option<oneshot::Sender<SubmitAnswer>>) {
         if let Some(answer) = answer.take() {
-            self.core.mark_ours(self.txid, self.raw.clone());
-            let _ = answer.send(Ok(self.txid));
+            self.core.mark_ours(self.transaction.clone());
+            let _ = answer.send(Ok(self.transaction.txid()));
         }
     }
 
@@ -219,7 +218,7 @@ impl<S: ChainDataSource> Submission<S> {
         match (entry, &self.peers) {
             (Entry::Trusted(member), _) => {
                 let send = |source: Arc<S>| {
-                    let raw = self.raw.to_vec();
+                    let raw = self.transaction.raw().to_vec();
                     async move { source.send_raw_transaction(raw).await }
                 };
                 match self.balancer.submit(member, send).await {
@@ -238,7 +237,7 @@ impl<S: ChainDataSource> Submission<S> {
                     },
                 }
             }
-            (Entry::Peers, Some(peers)) => match peers.push(self.raw.clone()).await {
+            (Entry::Peers, Some(peers)) => match peers.push(self.transaction.raw().clone()).await {
                 Ok(()) => Pushed::Delivered,
                 Err(cause) => Pushed::Unreachable(cause),
             },
@@ -251,7 +250,7 @@ impl<S: ChainDataSource> Submission<S> {
     /// The transaction as the view shows it, against the entries tried so far
     fn seen(&self, tried: &[Entry]) -> Seen {
         let view = self.core.current();
-        let sighting = view.sighting(&self.txid);
+        let sighting = view.sighting(&self.transaction.txid());
         let listing = sighting.map(|s| s.trusted()).unwrap_or_default();
         let quorum = sighting.is_some_and(|s| s.quorum());
         Seen::of(listing, quorum, view.mempool_readers(), view.peers_quorate(), tried)

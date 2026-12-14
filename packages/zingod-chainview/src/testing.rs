@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zcash_protocol::local_consensus::LocalNetwork;
-use zcash_protocol::{BlockHash, TxId};
+use zcash_protocol::BlockHash;
 use zingod_header_chain::HeaderChainSnapshot;
 use zingod_primitives::types::{BlockRef, FinalityDepth};
 use zingod_source::BlockchainInfo;
 use zingod_traffic::{Health, TrustedValidatorId};
 
-use crate::chain_view_snapshot::Sighting;
+use crate::chain_view_snapshot::{Sighting, Unmined};
 use crate::{ChainViewSnapshot, TrustedValidatorMeta, TrustedValidatorSet};
 
 impl ChainViewSnapshot {
@@ -26,7 +26,7 @@ impl ChainViewSnapshot {
         chain: Option<Arc<HeaderChainSnapshot>>,
         held_by: TrustedValidatorSet,
         addresses: &[&str],
-        ours: &[(TxId, Bytes)],
+        ours: &[Bytes],
     ) -> Self {
         let trusted_validators =
             addresses.iter().map(|at| TrustedValidatorMeta::new((*at).to_owned()));
@@ -45,8 +45,9 @@ impl ChainViewSnapshot {
                 }
             }
         }
-        for (txid, raw) in ours {
-            view.mempool.insert(*txid, Sighting::relayed(raw.clone()));
+        for raw in ours {
+            let transaction = Unmined::decode(raw.clone()).expect("ours: a decodable transaction");
+            view.mempool.insert(transaction.txid(), Sighting::relayed(transaction));
         }
         view
     }

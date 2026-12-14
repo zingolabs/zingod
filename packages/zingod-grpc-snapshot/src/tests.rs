@@ -12,14 +12,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::consensus::NetworkType;
-use zcash_protocol::TxId;
 use zingod_chainview::{ChainView, ChainViewSnapshot, TrustedValidatorSet};
 use zingod_header_chain::testing::{insert, insert_unwitnessed};
 use zingod_header_chain::{HeaderChain, HeaderChainSnapshot};
 use zingod_nfs::{ChainParams, NfsPublication};
 use zingod_persistence::{fs::SimFs, DiskEngine, DiskView, PersistenceEngine, Store};
 use zingod_primitives::types::{Block, BlockRef, FinalityDepth};
-use zingod_source::testing::{h, within, MockChain};
+use zingod_source::testing::{h, raw_transaction, within, MockChain};
 use zingod_sync::IndexKind;
 use zingod_sync::SyncProgress;
 use zingod_traffic::{Health, Limits, TrafficBalancer, TrustedValidator};
@@ -134,13 +133,13 @@ fn one_snapshot_renders_every_gauge() {
     let durable = [(IndexKind::BlockHash, store.durable())];
     let indexed = NfsPublication::fixed(Arc::clone(&chain), a5, ChainParams::of(&builder), durable);
 
-    let relayed = TxId::from_bytes([1; 32]);
+    let (_, relayed) = raw_transaction(1, 0);
     let addresses = ["10.0.0.1:8232", "10.0.0.2:8232"];
     let view = ChainViewSnapshot::fixed(
         Some(Arc::clone(&chain)),
         TrustedValidatorSet::at([0]),
         &addresses,
-        &[(relayed, Bytes::from_static(b"relayed"))],
+        &[Bytes::from(relayed)],
     );
     let view = view.trusted_validator(1, Health::Degraded, 0);
     let grpc_snapshot = GrpcSnapshots::fixed(Some(Arc::new(indexed)), Arc::new(view)).load();
@@ -323,7 +322,7 @@ fn the_mempool_is_served_only_while_a_live_validator_holds_best_or_peers_are_quo
 struct Drill {
     a: Vec<Arc<Block>>,
     s5: BlockRef,
-    mined: TxId,
+    mined: Bytes,
     chain: Arc<HeaderChainSnapshot>,
     params: ChainParams,
     prev: Arc<GrpcSnapshot<DiskView>>,
@@ -345,7 +344,8 @@ impl Drill {
         let prev = core.handle().load();
         core.publish(served(&chain, params, a[6].block_ref()), view);
         let next = core.handle().load();
-        let mined = builder.tx(a6, 1).txid;
+        let mined = builder.tx_bytes(builder.tx(a6, 1).txid).expect("mined in A6");
+        let mined = Bytes::copy_from_slice(mined);
         Self { a, s5, mined, chain, params, prev, next }
     }
 
@@ -363,7 +363,7 @@ impl Drill {
 }
 
 /// Both validators holding `chain`'s best, `mempool` listed
-fn view(chain: &Arc<HeaderChainSnapshot>, mempool: &[(TxId, Bytes)]) -> ChainViewSnapshot {
+fn view(chain: &Arc<HeaderChainSnapshot>, mempool: &[Bytes]) -> ChainViewSnapshot {
     let addresses = ["10.0.0.1:8232", "10.0.0.2:8232"];
     ChainViewSnapshot::fixed(
         Some(Arc::clone(chain)),
@@ -530,7 +530,7 @@ fn check_catches_an_epoch_carrying_a_tx_its_served_tip_mined() {
         d.params,
         none,
     );
-    let stale = view(&d.chain, &[(d.mined, Bytes::from_static(&[0x66]))]);
+    let stale = view(&d.chain, std::slice::from_ref(&d.mined));
     let wake = watch::Sender::new(()).subscribe();
     let feed = Feed::open(stale.arrivals(None), HashSet::new(), wake);
     let planted = GrpcSnapshot { indexed: Some(Arc::new(indexed)), feed, ..copy(&d.next) };

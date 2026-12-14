@@ -160,8 +160,7 @@ impl Model {
     }
 
     fn view(&self) -> Arc<ChainViewSnapshot> {
-        let raw = |(txid, raw): (&TxId, &Vec<u8>)| (*txid, Bytes::from(raw.clone()));
-        let ours: Vec<(TxId, Bytes)> = self.mempool.iter().map(raw).collect();
+        let ours: Vec<Bytes> = self.mempool.values().cloned().map(Bytes::from).collect();
         let chain = Some(self.chain());
         let view = ChainViewSnapshot::fixed(chain, Self::set(self.held), &ADDRESSES, &ours);
         let ahead = Self::set(self.held & self.ahead).positions();
@@ -344,7 +343,7 @@ fn run(moves: Vec<Move>) {
                 Ok(tail) => {
                     assert!(mempool_read, "{}: a stream opened", gate());
                     let epoch = model.epochs.len() - 1;
-                    let received = tail.opening().iter().map(|entry| entry.txid).collect();
+                    let received = tail.opening().iter().map(|entry| entry.txid()).collect();
                     tails.push(Tailed { tail, epoch, received, ended: false });
                 }
                 Err(refused) => {
@@ -355,7 +354,7 @@ fn run(moves: Vec<Move>) {
         for (at, tailed) in tails.iter_mut().enumerate().filter(|(_, tailed)| !tailed.ended) {
             while let Some(next) = tailed.tail.next().now_or_never() {
                 match next {
-                    Some(logged) => tailed.received.push(logged.entry.txid),
+                    Some(logged) => tailed.received.push(logged.entry.txid()),
                     None => {
                         tailed.ended = true;
                         break;

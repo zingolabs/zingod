@@ -23,11 +23,10 @@ use zcash_protocol::value::Zatoshis;
 use zcash_protocol::TxId;
 use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::PeerTxId;
-use zingod_source::decode_transaction;
 
 use crate::admission::{admissible, NextBlock, Refused};
 use crate::chain_view_core::{Candidate, ChainViewCore};
-use crate::chain_view_snapshot::ChainViewSnapshot;
+use crate::chain_view_snapshot::{ChainViewSnapshot, Unmined};
 use crate::ports::{PeerSource, UnspentOutputs};
 
 /// Every live outbound peer's mempool asked this often
@@ -87,11 +86,10 @@ impl PeerMempool {
         }
         let next = NextBlock::above(best.height, &self.schedule);
         let mut admitted = Vec::new();
-        for (id, raw, judged) in
-            judge(&view, self.utxos.as_ref(), next, self.bytes(candidates).await)
-        {
+        let fetched = self.fetched(candidates).await;
+        for (id, judged) in judge(&view, self.utxos.as_ref(), next, fetched) {
             match judged {
-                Ok(fee) => admitted.push((id, raw, fee)),
+                Ok((transaction, fee)) => admitted.push((id, transaction, fee)),
                 Err(why) if why.retried() => {
                     debug!(txid = %id.txid, %why, "Quorum transaction waits")
                 }
@@ -104,42 +102,55 @@ impl PeerMempool {
         self.core.admit_by_quorum(admitted);
     }
 
-    /// Held bytes as they are, the rest asked of the peers in one request
-    async fn bytes(&self, candidates: Vec<Candidate>) -> Vec<(PeerTxId, Bytes)> {
+    /// Held transactions as they are, the rest asked of the peers in one request and decoded
+    async fn fetched(&self, candidates: Vec<Candidate>) -> Vec<Fetched> {
         let (held, missing): (Vec<Candidate>, Vec<Candidate>) =
-            candidates.into_iter().partition(|(_, raw)| raw.is_some());
-        let mut found: Vec<(PeerTxId, Bytes)> =
-            held.into_iter().filter_map(|(id, raw)| Some((id, raw?))).collect();
+            candidates.into_iter().partition(|(_, held)| held.is_some());
+        let mut found: Vec<Fetched> =
+            held.into_iter().filter_map(|(id, held)| Some((id, Ok(held?)))).collect();
         let ids: Vec<PeerTxId> = missing.into_iter().map(|(id, _)| id).collect();
         if ids.is_empty() {
             return found;
         }
         match self.peers.transactions(ids.clone()).await {
-            Ok(raws) => {
-                found.extend(ids.into_iter().zip(raws).filter_map(|(id, raw)| Some((id, raw?))))
-            }
+            Ok(raws) => found.extend(
+                ids.into_iter().zip(raws).filter_map(|(id, raw)| Some((id, decoded(raw?)))),
+            ),
             Err(cause) => debug!(%cause, "Quorum transactions unanswered"),
         }
         found
     }
 }
 
-/// Each candidate's bytes against `next`, `utxos` and `view`'s held transactions → its fee, or why
+/// One candidate's transaction, or why its bytes are none
+pub(crate) type Fetched = (PeerTxId, Result<Unmined, Refused>);
+
+/// One candidate with its fee, or why it is not admitted
+pub(crate) type Judged = (PeerTxId, Result<(Unmined, Zatoshis), Refused>);
+
+pub(crate) fn decoded(raw: Bytes) -> Result<Unmined, Refused> {
+    Unmined::decode(raw).map_err(|cause| Refused::Malformed(cause.to_string()))
+}
+
+/// Each candidate against `next`, `utxos` and `view`'s held transactions → it + its fee, or why
 /// not (`Refused::retried` = maybe a later round)
 pub(crate) fn judge(
     view: &ChainViewSnapshot,
     utxos: &dyn UnspentOutputs,
     next: NextBlock,
-    fetched: Vec<(PeerTxId, Bytes)>,
-) -> Vec<(PeerTxId, Bytes, Result<Zatoshis, Refused>)> {
+    fetched: Vec<Fetched>,
+) -> Vec<Judged> {
     let prevouts = |inputs: &[OutPoint]| {
         let served = utxos.values(inputs).unwrap_or_else(|| vec![None; inputs.len()]);
         let value = |(at, served): (&OutPoint, Option<Zatoshis>)| served.or_else(|| held(view, at));
         inputs.iter().zip(served).map(value).collect()
     };
-    let judged = |(id, raw): (PeerTxId, Bytes)| {
-        let fee = admissible(&raw, next, prevouts);
-        (id, raw, fee)
+    let judged = |(id, fetched): Fetched| {
+        let priced = fetched.and_then(|transaction| {
+            let fee = admissible(transaction.tx(), next, prevouts)?;
+            Ok((transaction, fee))
+        });
+        (id, priced)
     };
     fetched.into_iter().map(judged).collect()
 }
@@ -147,7 +158,6 @@ pub(crate) fn judge(
 /// `at` among the held transactions' outputs (a parent still unmined)
 fn held(view: &ChainViewSnapshot, at: &OutPoint) -> Option<Zatoshis> {
     let parent = view.mempool.get(&TxId::from_bytes(*at.hash()))?;
-    let tx = decode_transaction(parent.raw()).ok()?;
     let index = usize::try_from(at.n()).expect("u32 fits usize");
-    tx.transparent.outputs.get(index).map(|output| output.value)
+    parent.transaction().tx().transparent.outputs.get(index).map(|output| output.value)
 }

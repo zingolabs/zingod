@@ -133,7 +133,7 @@ fn getrawtransaction(node: &mut Node, params: &[Value]) -> Reply {
     let verbose = params.get(1).and_then(Value::as_u64) == Some(1);
     let not_found = || (-5, "No such mempool or main chain transaction".to_owned());
     let (bytes, height) = match node.held(txid) {
-        Some(unmined) => (unmined.bytes.clone(), None),
+        Some(unmined) => (node.misserved.get(&txid).unwrap_or(&unmined.bytes).clone(), None),
         None => {
             let held = node.chain.containing(txid).ok_or_else(not_found)?;
             (node.chain.tx_bytes[&txid].clone(), Some(held.block.header().height))
@@ -300,6 +300,7 @@ struct Node {
     relay: Result<(), SendRawTransactionError>,
     telemetry: Telemetry,
     lie: Option<Lie>,
+    misserved: HashMap<TxId, Vec<u8>>,
     latency: BTreeMap<&'static str, Duration>,
     unreachable: BTreeSet<&'static str>,
     lacks: BTreeSet<&'static str>,
@@ -337,6 +338,7 @@ impl MockValidator {
             relay: Ok(()),
             telemetry: Telemetry { peers: Some(Vec::new()), release: Some(release) },
             lie: None,
+            misserved: HashMap::new(),
             latency: BTreeMap::new(),
             unreachable: BTreeSet::new(),
             lacks: BTreeSet::new(),
@@ -438,6 +440,11 @@ impl MockValidator {
         self.node().lie = lie;
     }
 
+    /// Mempool entry `txid` still listed, `getrawtransaction` answering `bytes` for it
+    pub fn misserve(&self, txid: TxId, bytes: Vec<u8>) {
+        self.node().misserved.insert(txid, bytes);
+    }
+
     /// Calls of `method` answered or refused in an answered request (a batch counts each item)
     pub fn calls(&self, name: &str) -> usize {
         self.node().calls.get(method(name)).copied().unwrap_or(0)
@@ -537,7 +544,7 @@ impl Node {
         self.relay.clone()?;
         let malformed =
             |error: crate::DecodeError| SendRawTransactionError::Malformed(error.to_string());
-        let (_, tx) = crate::decode_prepared(&raw).map_err(malformed)?;
+        let tx = crate::decode_transaction(&raw).map_err(malformed)?;
         let invalid = |refused: Refused| SendRawTransactionError::Rejected {
             code: -25,
             message: refused.to_string(),

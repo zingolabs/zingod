@@ -34,7 +34,7 @@ use crate::mock_peers::MockPeers;
 use crate::peer_mempool::PEER_MEMPOOL_POLL;
 use crate::{
     Agreement, Alarm, ChainView, MempoolEntry, Projection, SubmitError, SubmitPolicy,
-    TrustedValidatorSet,
+    TrustedValidatorSet, Unmined,
 };
 
 const DEPTH: u32 = 10;
@@ -162,16 +162,56 @@ async fn the_mempool_opens_once_a_polled_validator_holds_the_verified_best_each_
     assert_eq!(unpolled.best(), Some(tip), "the header chain's best, before any poll");
     assert!(unpolled.mempool().is_none(), "verified, no holder polled: no mempool");
     assert_eq!(polled.held_by(), TrustedValidatorSet::at([0]), "polled at the best: its holder");
-    let entry = |txid, raw: &[u8], fee| MempoolEntry {
-        txid,
-        raw: Bytes::from(raw.to_vec()),
+    let entry = |raw: &[u8], fee| MempoolEntry {
+        transaction: Unmined::decode(Bytes::from(raw.to_vec())).expect("decodes"),
         fee: Some(zats(fee)),
         projection: Projection::default(),
     };
-    let mut listed = vec![entry(one, &one_raw, 1_000), entry(two, &two_raw, 2_000)];
-    listed.sort_by_key(|entry| entry.txid);
+    let mut listed = vec![entry(&one_raw, 1_000), entry(&two_raw, 2_000)];
+    listed.sort_by_key(MempoolEntry::txid);
+    let listed_txids: Vec<TxId> = listed.iter().map(MempoolEntry::txid).collect();
+    let mut txids = vec![one, two];
+    txids.sort();
+    assert_eq!(listed_txids, txids, "each held under the txid its validator listed");
     let entries: Vec<_> = polled.mempool().expect("held").entries().collect();
     assert_eq!(entries, listed, "each entry at its validator's fee");
+    cancel.cancel();
+}
+
+/// A validator lists 1, 2 and 3, serving 2 as 1's bytes and 3 cut short: only 1 is held, the
+/// mempool still served
+#[tokio::test(start_paused = true)]
+async fn a_listed_transaction_served_as_other_or_undecodable_bytes_is_never_held() {
+    let alice = p2pkh([0xaa; 20]);
+    let mut chain = MockChain::regtest();
+    let funded = [1, 2, 3].map(|_| {
+        let block = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 10_000)));
+        chain.output(block, 0, 0)
+    });
+    let tip = chain.mine_empty(8);
+    let [(one, one_raw), (two, two_raw), (three, three_raw)] =
+        funded.map(|prevout| raw_transparent(&[prevout], &[(&alice, 9_000)]));
+    let validator = Arc::new(chain.validator(tip));
+    for raw in [&one_raw, &two_raw, &three_raw] {
+        let submitted = chain.submit_raw(raw.clone());
+        validator.hear(&chain, submitted);
+    }
+    validator.misserve(two, one_raw.clone());
+    validator.misserve(three, three_raw[..three_raw.len() - 1].to_vec());
+    let (view, balancer, cancel) = view_merging_polls(&[validator], &["one:8232"], None);
+    view.set_chain(Some(HeaderChainSnapshot::of(&chain, tip)));
+
+    next_poll_merged(&balancer).await;
+    next_poll_merged(&balancer).await;
+
+    let polled = view.subscriber().current();
+    let held: Vec<(TxId, Bytes)> = polled
+        .mempool()
+        .expect("held")
+        .entries()
+        .map(|entry| (entry.txid(), entry.transaction.raw().clone()))
+        .collect();
+    assert_eq!(held, [(one, Bytes::from(one_raw))], "1 alone, under its own txid, across polls");
     cancel.cancel();
 }
 
@@ -198,7 +238,7 @@ async fn arrivals_since_a_pinned_view_are_each_newly_held_transaction_once() {
     next_poll_merged(&balancer).await;
 
     let txids = |entries: Vec<MempoolEntry>| -> Vec<TxId> {
-        let mut txids: Vec<TxId> = entries.iter().map(|entry| entry.txid).collect();
+        let mut txids: Vec<TxId> = entries.iter().map(MempoolEntry::txid).collect();
         txids.sort();
         txids
     };
@@ -254,7 +294,8 @@ async fn a_catching_up_validator_holds_its_tip_serves_no_mempool_and_lists_again
     assert!(catching_up.mempool().is_none(), "catching up: no mempool served");
     assert_eq!(catching_up.sighting(&one), None, "its only listing of 1 retracted");
     assert_eq!(caught_up.trusted_validators()[0].health, Health::Live, "active again");
-    let listed: Vec<TxId> = caught_up.mempool().expect("held").entries().map(|e| e.txid).collect();
+    let listed: Vec<TxId> =
+        caught_up.mempool().expect("held").entries().map(|e| e.txid()).collect();
     assert_eq!(listed, [two], "active again: its listing served");
     cancel.cancel();
 }
@@ -286,7 +327,7 @@ async fn holders_are_whoever_holds_the_verified_best_each_joining_as_it_answers(
     let listing = first.sighting(&tx7).map(|sighting| sighting.trusted());
     assert_eq!(listing, Some(TrustedValidatorSet::at([0])), "tx 7's trusted listers");
     assert_eq!(first.mempool_readers(), TrustedValidatorSet::at([0]), "mempools read: a's");
-    let servable: Vec<TxId> = first.arrivals(None).iter().map(|entry| entry.txid).collect();
+    let servable: Vec<TxId> = first.arrivals(None).iter().map(MempoolEntry::txid).collect();
     assert_eq!(servable, [tx7], "servable once a holder lists it");
     assert_eq!(joined.held_by(), TrustedValidatorSet::at([0, 1]), "b answers: joins");
     cancel.cancel();
@@ -381,14 +422,17 @@ async fn a_checked_send_answers_at_once_is_served_unpriced_and_is_relayed_to_one
 
     let waited = asked.elapsed();
     let served =
-        view.subscriber().current().mempool().expect("held").entries().find(|e| e.txid == txid);
+        view.subscriber().current().mempool().expect("held").entries().find(|e| e.txid() == txid);
     tokio::time::sleep(SLOW_RELAY + Duration::from_secs(1)).await;
     let calls = |method| validators.iter().map(|v| v.calls(method)).sum::<usize>();
     assert_eq!(answered.expect("answered on the check"), txid, "the txid of the bytes");
     assert_eq!(waited, Duration::ZERO, "answered on the check, not after the {SLOW_RELAY:?} relay");
     assert_eq!(calls("checkadmission"), 1, "one holder checked it");
-    let unpriced =
-        MempoolEntry { txid, raw: Bytes::from(sent), fee: None, projection: Projection::default() };
+    let unpriced = MempoolEntry {
+        transaction: Unmined::decode(Bytes::from(sent)).expect("decodes"),
+        fee: None,
+        projection: Projection::default(),
+    };
     assert_eq!(served, Some(unpriced), "ours, served before any listing, unpriced");
     assert_eq!(calls("sendrawtransaction"), 1, "relayed: one trusted entry (no peers)");
     cancel.cancel();
@@ -669,8 +713,8 @@ async fn a_listing_handed_to_a_peer_quorum_keeps_its_sighting_when_the_validator
     let reader = view.subscriber();
     // a sighting's first render survives it (a re-added one renders afresh)
     let rendered = |text: &'static str| {
-        let render = || Ok::<_, ()>(Bytes::from_static(text.as_bytes()));
-        reader.current().sighting(&a).map(|s| s.entry(a).projection.get_or_render(render))
+        let render = || Bytes::from_static(text.as_bytes());
+        reader.current().sighting(&a).map(|s| s.entry().projection.get_or_render(render))
     };
     next_poll_merged(&balancer).await;
     tokio::time::sleep(PEER_MEMPOOL_POLL).await;
@@ -680,7 +724,7 @@ async fn a_listing_handed_to_a_peer_quorum_keeps_its_sighting_when_the_validator
     down_and_merged(&balancer, 0).await;
 
     let pinned = reader.current();
-    assert_eq!(listed, Some(Ok(Bytes::from("listed"))), "held by the validator + the quorum");
+    assert_eq!(listed, Some(Bytes::from("listed")), "held by the validator + the quorum");
     assert_eq!(pinned.trusted_validators()[0].health, Health::Down, "its listing retracted");
     assert!(
         pinned.held_by().is_empty(),
@@ -688,7 +732,7 @@ async fn a_listing_handed_to_a_peer_quorum_keeps_its_sighting_when_the_validator
         pinned.held_by()
     );
     let served: Vec<(TxId, Option<Zatoshis>)> =
-        pinned.mempool().expect("a quorum reads").entries().map(|e| (e.txid, e.fee)).collect();
+        pinned.mempool().expect("a quorum reads").entries().map(|e| (e.txid(), e.fee)).collect();
     assert_eq!(served, [(a, Some(zats(1_000)))], "the quorum keeps it, at the validator's fee");
     assert_eq!(rendered("re-added"), listed, "the same sighting throughout");
     cancel.cancel();
@@ -728,7 +772,7 @@ async fn a_peer_quorum_admits_a_child_a_round_after_its_parent_and_refuses_a_neg
     let served = || -> Vec<(TxId, Option<Zatoshis>)> {
         let view = reader.current();
         let mut served: Vec<_> =
-            view.mempool().expect("a quorum reads").entries().map(|e| (e.txid, e.fee)).collect();
+            view.mempool().expect("a quorum reads").entries().map(|e| (e.txid(), e.fee)).collect();
         served.sort();
         served
     };
@@ -802,7 +846,7 @@ async fn with_no_trusted_validator_a_send_relays_once_via_peers_answered_once_a_
         .mempool()
         .expect("a quorum reads")
         .entries()
-        .map(|e| (e.txid, e.fee))
+        .map(|e| (e.txid(), e.fee))
         .collect();
     assert_eq!(served, [(sent, Some(zats(500)))], "ours, priced from the UTXO set");
     cancel.cancel();
@@ -1016,7 +1060,7 @@ async fn a_validator_gone_down_withdraws_its_hold_and_listings_and_its_return_re
     let reader = view.subscriber();
     let serves_tx1 = || {
         let pinned = reader.current();
-        pinned.mempool().is_some_and(|mempool| mempool.entries().any(|entry| entry.txid == tx1))
+        pinned.mempool().is_some_and(|mempool| mempool.entries().any(|entry| entry.txid() == tx1))
     };
     eventually("tx 1 served", serves_tx1).await;
 

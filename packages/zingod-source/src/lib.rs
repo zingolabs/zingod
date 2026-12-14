@@ -29,9 +29,7 @@ pub use chain_data_source::{
     MetadataReading, PollReading, RawMempoolTransactions, SendRawTransactionError, Telemetry,
     TransactionResponse,
 };
-pub use decode::{
-    decode_block, decode_prepared, decode_transaction, mined_transaction, DecodeError, Prepared,
-};
+pub use decode::{decode_block, decode_transaction, mined_transaction, DecodeError};
 pub use endpoint::{Auth, Endpoint, EndpointError, LinkLimits, Reach, Timeouts};
 pub use error::{FailureMode, NonDomainError, QueryError};
 pub use indexer_client::ZebraIndexerGrpcClient;
