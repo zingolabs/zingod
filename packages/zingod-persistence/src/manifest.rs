@@ -74,7 +74,10 @@ pub enum ManifestError {
     #[error("MANIFEST checksum mismatch")]
     Checksum,
 
-    #[error("MANIFEST is {len} bytes, not this build's two-slot layout: resync the index")]
+    #[error(
+        "MANIFEST is {len} bytes, not what this build's format of the index writes (another \
+         format, or an older layout): resync the index"
+    )]
     Layout { len: u64 },
 
     #[error("MANIFEST body claims {claimed} bytes, {actual} present")]
@@ -385,14 +388,15 @@ mod tests {
     fn latest_refuses_slot_pairs_no_crash_leaves_and_another_identity_s_directory() {
         let committed = file(None, commit(1, &[1]));
         let room = SLOT - HEADER - IDENTITY.len() - CRC;
+        let another_layout = |len: u64| ManifestError::Layout { len }.to_string();
         // (case, read as, file, refused)
         #[rustfmt::skip]
         let cases: [(&str, Identity, Vec<u8>, String); 8] = [
-            ("a third map's slots",  Identity { slot: slot_len(3), ..IDENTITY }, committed.clone(), "MANIFEST is 131072 bytes, not this build's two-slot layout: resync the index".into()),
+            ("a third map's slots",  Identity { slot: slot_len(3), ..IDENTITY }, committed.clone(), another_layout(131_072)),
             ("both slots torn",      IDENTITY, file(torn(2, &[2]), torn(1, &[1])),     "MANIFEST checksum mismatch".into()),
             ("both slots overlong",  IDENTITY, file(overlong(), overlong()),           format!("MANIFEST body claims {SLOT} bytes, {room} present")),
-            ("older 40-byte layout", IDENTITY, vec![1; 40],                            "MANIFEST is 40 bytes, not this build's two-slot layout: resync the index".into()),
-            ("empty file",           IDENTITY, vec![],                                 "MANIFEST is 0 bytes, not this build's two-slot layout: resync the index".into()),
+            ("older 40-byte layout", IDENTITY, vec![1; 40],                            another_layout(40)),
+            ("empty file",           IDENTITY, vec![],                                 another_layout(0)),
             ("another name",         Identity { name: "hashes", ..IDENTITY },  committed.clone(), "directory holds `heights`, expected `hashes`".into()),
             ("another format",       Identity { format: 4, ..IDENTITY },       committed.clone(), "directory holds format 3, this build reads format 4".into()),
             ("another scope",        Identity { scope: "main", ..IDENTITY },   committed,         "directory was built for `test`, opened for `main`".into()),
