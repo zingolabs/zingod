@@ -37,26 +37,46 @@ const TX_ORCHARD_ACTIONS: u64 = 6;
 const TX_VIN: u64 = 7;
 const TX_VOUT: u64 = 8;
 const TX_IRONWOOD_ACTIONS: u64 = 9;
+const TX_PQ_VIN: u64 = 10;
+const TX_PQ_VOUT: u64 = 11;
 
-/// Pools a response carries ([`Default`] = empty `poolTypes` = every shielded pool, no
-/// transparent)
+/// Pools a response carries ([`Default`] = empty `poolTypes` = every shielded pool, neither
+/// transparent one)
+///
+/// - `transparent` = `vin` / `vout` only, `pq_transparent` = `pqVin` / `pqVout` only (ZIP 273)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pools {
     pub sapling: bool,
     pub orchard: bool,
     pub ironwood: bool,
     pub transparent: bool,
+    pub pq_transparent: bool,
 }
 
 impl Default for Pools {
     fn default() -> Self {
-        Self { sapling: true, orchard: true, ironwood: true, transparent: false }
+        Self { sapling: true, orchard: true, ironwood: true, ..Self::NONE }
     }
 }
 
 impl Pools {
     /// Every pool (= what the record holds: projection a no-op)
-    pub const ALL: Self = Self { sapling: true, orchard: true, ironwood: true, transparent: true };
+    pub const ALL: Self = Self {
+        sapling: true,
+        orchard: true,
+        ironwood: true,
+        transparent: true,
+        pq_transparent: true,
+    };
+
+    /// No pool (every transaction dropped, the block still sent)
+    pub const NONE: Self = Self {
+        sapling: false,
+        orchard: false,
+        ironwood: false,
+        transparent: false,
+        pq_transparent: false,
+    };
 
     /// `Some(kept)` for a pool component field, `None` for the rest (identity, fee: always kept)
     fn component(&self, field: u64) -> Option<bool> {
@@ -65,6 +85,7 @@ impl Pools {
             TX_ORCHARD_ACTIONS => Some(self.orchard),
             TX_IRONWOOD_ACTIONS => Some(self.ironwood),
             TX_VIN | TX_VOUT => Some(self.transparent),
+            TX_PQ_VIN | TX_PQ_VOUT => Some(self.pq_transparent),
             _ => None,
         }
     }
@@ -245,9 +266,10 @@ mod tests {
     use std::slice;
 
     use zcash_protocol::value::Zatoshis;
-    use zingod_primitives::types::TreeSize;
+    use zcash_transparent::bundle::{pq, OutPoint};
+    use zingod_primitives::types::{PqLock, TreeSize};
     use zingod_proto::frame::framed_len;
-    use zingod_source::testing::{p2pkh, MockChain};
+    use zingod_source::testing::{p2pkh, raw_v7_transparent, MockChain};
 
     use super::*;
     use crate::{compact_tx, encode_compact_block};
@@ -275,20 +297,29 @@ mod tests {
     /// walk rewrites framing: an off-by-one corrupts an unrelated field)
     #[test]
     fn projection_drops_only_the_pools_not_requested() {
-        // coinbase pays (transparent only), tx carries every pool
+        // slots: 0 coinbase (transparent only), 1 every shielded pool + transparent, 2 v7: a
+        // legacy input paying a legacy + a post-quantum output
         let alice = p2pkh([0xaa; 20]);
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
         let mut chain = MockChain::regtest();
-        let one = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 17_345)));
-        let paid = chain.output(one, 0, 0);
+        let one = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 17_345).pay(&alice, 1_000)));
+        let (paid, locking) = (chain.output(one, 0, 0), chain.output(one, 0, 1));
+        let (_, locks) = raw_v7_transparent(&[locking], &[(&alice, 300)], &[], &[(lock, 600)], 100);
         let two = chain.mine(|b| {
-            b.coinbase(|c| c.pay(&alice, 625)).tx(|t| {
-                t.spend(paid)
-                    .pay(&alice, 12_345)
-                    .sapling_spend(0x33)
-                    .sapling_output(0x44)
-                    .orchard_action(0x77, 0x78)
-                    .ironwood_action(0x88, 0x89)
-            })
+            b.coinbase(|c| c.pay(&alice, 625))
+                .tx(|t| {
+                    t.spend(paid)
+                        .pay(&alice, 12_345)
+                        .sapling_spend(0x33)
+                        .sapling_output(0x44)
+                        .orchard_action(0x77, 0x78)
+                        .ironwood_action(0x88, 0x89)
+                })
+                .raw_tx(locks)
         });
         let stored =
             encode_compact_block(chain.block(two.hash), &chain.fees(two.hash), &TreeSizes::ZERO);
@@ -302,7 +333,7 @@ mod tests {
         let every_pool = project(slice::from_ref(&stored), Pools::ALL);
         assert_eq!(every_pool, Some(stored.clone()), "every pool = the stored bytes");
 
-        // coinbase (transparent only) dropped either way
+        // coinbase + the v7 (no shielded component) dropped either way
         let shielded =
             compact_formats::CompactTx { vin: Vec::new(), vout: Vec::new(), ..full.vtx[1].clone() };
         let expected = compact_formats::CompactBlock { vtx: vec![shielded], ..full.clone() };
@@ -316,41 +347,64 @@ mod tests {
             vout: Vec::new(),
             ..full.vtx[1].clone()
         };
-        let expected = compact_formats::CompactBlock { vtx: vec![orchard], ..full };
-        let pools = Pools { sapling: false, orchard: true, ironwood: false, transparent: false };
+        let expected = compact_formats::CompactBlock { vtx: vec![orchard], ..full.clone() };
+        let pools = Pools { orchard: true, ..Pools::NONE };
         assert_eq!(projected(pools), expected, "orchard only");
+
+        let stored_pq = (full.vtx[2].vin.len(), full.vtx[2].vout.len(), full.vtx[2].pq_vout.len());
+        assert_eq!(stored_pq, (1, 1, 1), "stored v7: (vin, vout, pqVout) counts");
+        let locked =
+            compact_formats::CompactTx { vin: Vec::new(), vout: Vec::new(), ..full.vtx[2].clone() };
+        let expected = compact_formats::CompactBlock { vtx: vec![locked], ..full };
+        let pools = Pools { pq_transparent: true, ..Pools::NONE };
+        assert_eq!(projected(pools), expected, "post-quantum transparent only: no vin, no vout");
     }
 
     /// lightwalletd `FilterTxPool`: tx left with no component after projection dropped, every
     /// pool selection (`ALL` included, none = block still sent with no tx), from a block and one
     /// at a time from the mempool
+    ///
+    /// - `pqVin` / `pqVout` = the post-quantum transparent pool's components, never `TRANSPARENT`'s
     #[test]
     fn projection_drops_transactions_left_with_no_component() {
         let alice = p2pkh([0xaa; 20]);
         let mut chain = MockChain::regtest();
-        let one = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 1).pay(&alice, 1_100)));
-        let paid = chain.output(one, 0, 1);
-        // slots: 0 coinbase (transparent), 1 component-less, 2 sapling, 3 orchard, 4 transparent
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
+        let one =
+            chain.mine(|b| b.coinbase(|c| c.pay(&alice, 1).pay(&alice, 1_100).pay(&alice, 700)));
+        let (paid, locking) = (chain.output(one, 0, 1), chain.output(one, 0, 2));
+        let (locked, locks) = raw_v7_transparent(&[locking], &[], &[], &[(lock, 600)], 100);
+        let locked = OutPoint::new(locked.into(), 0);
+        let (_, relocks) = raw_v7_transparent(&[], &[], &[locked], &[(lock, 550)], 50);
+        // slots: 0 coinbase (transparent), 1 component-less, 2 sapling, 3 orchard, 4 transparent,
+        // 5 v7 legacy input → post-quantum output, 6 v7 post-quantum input → post-quantum output
         let two = chain.mine(|b| {
             b.coinbase(|c| c.pay(&alice, 625))
                 .tx(|t| t)
                 .tx(|t| t.sapling_output(0x44))
                 .tx(|t| t.orchard_action(0x77, 0x78))
                 .tx(|t| t.spend(paid).pay(&alice, 100).fee(1_000))
+                .raw_tx(locks)
+                .raw_tx(relocks)
         });
         let block = chain.block(two.hash);
         let stored = encode_compact_block(block, &chain.fees(two.hash), &TreeSizes::ZERO);
-        let none = Pools { sapling: false, orchard: false, ironwood: false, transparent: false };
+        let none = Pools::NONE;
         let full = compact_formats::CompactBlock::decode(&stored[FRAME_HEADER..]).expect("decodes");
-        assert_eq!(full.vtx.len(), 5, "stored record (GetBlock) keeps every tx");
+        assert_eq!(full.vtx.len(), 7, "stored record (GetBlock) keeps every tx");
 
         #[rustfmt::skip]
         let cases = [
-            ("shielded (default)", Pools::default(),                    [2, 3].as_slice()),
-            ("all",                Pools::ALL,                          &[0, 2, 3, 4]),
-            ("transparent",        Pools { transparent: true, ..none }, &[0, 4]),
-            ("orchard",            Pools { orchard: true, ..none },     &[3]),
-            ("none: block sent",   none,                                &[]),
+            ("shielded (default)",  Pools::default(),                       [2, 3].as_slice()),
+            ("all",                 Pools::ALL,                             &[0, 2, 3, 4, 5, 6]),
+            ("transparent",         Pools { transparent: true, ..none },    &[0, 4, 5]),
+            ("orchard",             Pools { orchard: true, ..none },        &[3]),
+            ("post-quantum",        Pools { pq_transparent: true, ..none }, &[5, 6]),
+            ("none: block sent",    none,                                   &[]),
         ];
         for (selection, pools, kept) in cases {
             let projected = project(slice::from_ref(&stored), pools).expect("walks");

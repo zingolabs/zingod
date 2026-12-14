@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 
 use zcash_protocol::consensus::BlockHeight;
-use zingod_persistence::{MapRead, View};
+use zingod_persistence::{MapRead, MapTable, View};
 
 use crate::{
     address::ReceiverKey,
@@ -61,6 +61,39 @@ impl<V: View> TransparentAddressReader<V> {
     }
 }
 
+/// Map holding `receiver`'s receives
+fn receives_map(receiver: ReceiverKey) -> MapTable {
+    match receiver {
+        ReceiverKey::Address(_) => RECEIVES,
+        ReceiverKey::Pq(_) => PQ_RECEIVES,
+    }
+}
+
+/// Lowest key of `receiver`'s receives at `height`, in [`receives_map`]
+fn first_key(receiver: ReceiverKey, height: BlockHeight) -> Vec<u8> {
+    match receiver {
+        ReceiverKey::Address(address) => {
+            encode_receive_key(&ReceiveKey::first(address, height)).to_vec()
+        }
+        ReceiverKey::Pq(lock) => encode_pq_receive_key(&PqReceiveKey::first(lock, height)).to_vec(),
+    }
+}
+
+/// One [`receives_map`] row of `receiver`
+fn received(receiver: ReceiverKey, key: &[u8], value: &[u8]) -> Received {
+    let value = value.try_into().expect("receive maps: RECEIVE_VALUE-wide values");
+    match receiver {
+        ReceiverKey::Address(_) => {
+            let key = key.try_into().expect("receives: RECEIVE_KEY-wide keys");
+            decode_receive(key, value).received()
+        }
+        ReceiverKey::Pq(_) => {
+            let key = key.try_into().expect("pq_receives: PQ_RECEIVE_KEY-wide keys");
+            decode_pq_receive(key, value).received()
+        }
+    }
+}
+
 impl<V: MapRead> TransparentAddressReader<V> {
     /// Receives of `receiver` from height `start` to the tip, both inclusive, ascending
     ///
@@ -76,32 +109,68 @@ impl<V: MapRead> TransparentAddressReader<V> {
             return Some(Vec::new());
         };
         // key-range end, exclusive: the height after the tip
-        let end = tip + 1;
-        match receiver {
-            ReceiverKey::Address(address) => {
-                let from = encode_receive_key(&ReceiveKey::first(address, start));
-                let to = encode_receive_key(&ReceiveKey::first(address, end));
-                let rows = self.view.map(RECEIVES).range(&from, &to, limit)?;
-                let rows = rows.iter().map(|(key, value)| {
-                    let key = key[..].try_into().expect("receives: RECEIVE_KEY-wide keys");
-                    let value = value[..].try_into().expect("receives: RECEIVE_VALUE-wide values");
-                    decode_receive(key, value).received()
-                });
-                Some(rows.collect())
-            }
-            ReceiverKey::Pq(lock) => {
-                let from = encode_pq_receive_key(&PqReceiveKey::first(lock, start));
-                let to = encode_pq_receive_key(&PqReceiveKey::first(lock, end));
-                let rows = self.view.map(PQ_RECEIVES).range(&from, &to, limit)?;
-                let rows = rows.iter().map(|(key, value)| {
-                    let key = key[..].try_into().expect("pq_receives: PQ_RECEIVE_KEY-wide keys");
-                    let value =
-                        value[..].try_into().expect("pq_receives: RECEIVE_VALUE-wide values");
-                    decode_pq_receive(key, value).received()
-                });
-                Some(rows.collect())
+        let (from, to) = (first_key(receiver, start), first_key(receiver, tip + 1));
+        let rows = self.view.map(receives_map(receiver)).range(&from, &to, limit)?;
+        Some(rows.iter().map(|(key, value)| received(receiver, key, value)).collect())
+    }
+
+    /// `receiver`'s first `at_most` unspent [`receives`](Self::receives) from height `start`
+    /// (inclusive), then every later one at the last's height
+    ///
+    /// - walks only the rows it answers from + the spent ones between them, each taken off `left`
+    /// - `None` = more than `left` (as [`receives`](Self::receives))
+    fn first_unspent(
+        &self,
+        receiver: ReceiverKey,
+        start: BlockHeight,
+        at_most: NonZeroUsize,
+        left: &mut usize,
+    ) -> Option<Vec<Received>> {
+        let Some(tip) = self.tip.filter(|&tip| start <= tip) else {
+            return Some(Vec::new());
+        };
+        let map = self.view.map(receives_map(receiver));
+        let (mut from, mut to) = (first_key(receiver, start), first_key(receiver, tip + 1));
+        let mut unspent: Vec<Received> = Vec::new();
+        loop {
+            let wanted = at_most.get().checked_sub(unspent.len()).filter(|&more| more > 0);
+            // one past `left`: a row over the budget refuses, never truncates
+            let rows = wanted.unwrap_or(at_most.get()).min(left.saturating_add(1));
+            let rows = NonZeroUsize::new(rows).expect("at least 1 wanted, at least 1 past `left`");
+            let (rows, next) = map.page(&from, &to, rows);
+            *left = left.checked_sub(rows.len())?;
+            let rows: Vec<Received> =
+                rows.iter().map(|(key, value)| received(receiver, key, value)).collect();
+            let spends = self.spends_of(&rows);
+            let live = rows.into_iter().zip(spends).filter(|(_, spend)| spend.is_none());
+            unspent.extend(live.map(|(row, _)| row));
+            let Some(next) = next else {
+                return Some(unspent);
+            };
+            from = next.to_vec();
+            if let Some(last) = unspent.last().filter(|_| unspent.len() >= at_most.get()) {
+                to = first_key(receiver, last.height + 1);
             }
         }
+    }
+
+    /// Each of `receivers`' first `at_most` unspent receives from height `start` (inclusive) +
+    /// the rest of that last one's height, in `receivers` order
+    ///
+    /// - enough for the first `at_most` of all of them merged by height
+    /// - `limit` = rows walked across all of them
+    pub(crate) fn first_unspent_of(
+        &self,
+        receivers: &[ReceiverKey],
+        start: BlockHeight,
+        at_most: NonZeroUsize,
+        limit: usize,
+    ) -> Option<Vec<Vec<Received>>> {
+        let mut left = limit;
+        receivers
+            .iter()
+            .map(|&receiver| self.first_unspent(receiver, start, at_most, &mut left))
+            .collect()
     }
 
     /// Each of `receivers`' [`receives`](Self::receives) from height `start` (inclusive) that

@@ -40,6 +40,10 @@ Reads put the two maps back together:
 - **Transactions**: the txids that paid the address (from `receives`), plus the
   txids that spent those outputs (from the `spent` hits).
 
+`first_utxos_of` is the capped UTXO read: it pages through `receives` (`MapRead::page`) and
+stops at the end of the height holding its last entry, so its cost and its share of the row
+budget follow the rows it walked, not the address's history.
+
 The cost is `O(received)` per address rather than `O(unspent)`. The gap only
 shows for a heavily reused address, such as an exchange hot wallet, not for a
 light wallet's mostly single-use receivers. In exchange, there is no carried

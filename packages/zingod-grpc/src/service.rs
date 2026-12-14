@@ -372,7 +372,10 @@ impl<S: ChainDataSource, V: PinnedView> Wired<S, V> {
                 let filter = decode(&request)?;
                 transactions::get_transaction(validators, &grpc_snapshot, &self.reads, filter).await
             }
-            GetLightdInfo => info::get_lightd_info(&grpc_snapshot, routes.network, routes.version),
+            GetLightdInfo => {
+                let (network, version) = (routes.network, routes.version);
+                info::get_lightd_info(&grpc_snapshot, network, version, &routes.indexes)
+            }
             GetStandardFee => info::get_standard_fee(&grpc_snapshot, routes.network),
         }
     }

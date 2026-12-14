@@ -80,14 +80,24 @@ serves that block, so a `GetLatestBlock` sent next returns it.
 The address methods (`GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetTaddressTransactions`) answer at the served tip.
 
-- A request covering more than 100,000 received outputs (the default limit) fails with
-  `RESOURCE_EXHAUSTED`. Send fewer addresses per request.
-- An address for another network fails with `INVALID_ARGUMENT`.
-- Do not page `GetAddressUtxos` by `startHeight`. It is not a unique resume key and paging can
-  stall ([lightwallet-protocol#33](https://github.com/zcash/lightwallet-protocol/issues/33)).
+- A request that reads more than 100,000 received outputs (the default limit) fails with
+  `RESOURCE_EXHAUSTED`. Send fewer addresses per request. `GetAddressUtxos` with `maxEntries`
+  reads only as far as the last entry it returns (spent outputs on the way count), so an address
+  of any size can be read in pages. Balances and transactions always read the whole history.
+- An address listed twice in one request, however it is spelled, is answered once.
+- An address for another network fails with `INVALID_ARGUMENT`. So does any address that is
+  neither a P2PKH or P2SH address nor a post-quantum lookup address, a Unified Address with any
+  other receiver included.
+- Legacy and post-quantum lookup addresses can be mixed in one request. A post-quantum lookup
+  address finds outputs of ZIP 273 format 0 only.
+- To page `GetAddressUtxos`, set `startHeight` to the last height returned and drop the entries
+  already seen. `startHeight` is not a unique resume key
+  ([lightwallet-protocol#33](https://github.com/zcash/lightwallet-protocol/issues/33)): a full
+  page holding a single height cannot advance, so raise `maxEntries`.
 
 Address queries tell the server which addresses belong to one wallet. To find transparent
-activity privately, request the `TRANSPARENT` pool in `GetBlockRange` and match scripts locally.
+activity privately, request the `TRANSPARENT` and `PQ_TRANSPARENT` pools in `GetBlockRange` and
+match scripts and post-quantum commitments locally.
 Coinbase inputs are omitted (a coinbase is the transaction at `CompactTx.index` 0), and
 `CompactTxIn` carries no value, so balances still require the address methods.
 
@@ -100,11 +110,13 @@ next block. The estimator version is 0.
 
 `poolTypes` on `GetBlockRange` and `GetMempoolTx` selects the pools returned:
 
-- Empty: Sapling, Orchard and Ironwood. Transparent data is excluded.
-- Otherwise: exactly the listed pools.
+- Empty: Sapling, Orchard and Ironwood. Transparent and post-quantum transparent data are
+  excluded.
+- Otherwise: exactly the listed pools. `TRANSPARENT` does not include `PQ_TRANSPARENT`.
 - `POOL_TYPE_INVALID` or an unknown value fails with `INVALID_ARGUMENT`.
+- A transaction with no data in the selected pools is omitted.
 
-`GetBlockRangeNullifiers` ignores `TRANSPARENT`, as the protocol specifies.
+`GetBlockRangeNullifiers` ignores `TRANSPARENT` and `PQ_TRANSPARENT`, as the protocol specifies.
 
 ## Deprecated and unsupported
 

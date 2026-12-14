@@ -46,7 +46,11 @@ fold(&parent, &block, &fees, &mut out);
   (asserted). A transparent input does not carry the value it spends, so the
   fee needs the UTXO set that
   [`zingod-index-utxo-set`](../zingod-index-utxo-set/usage.md)
-  keeps.
+  keeps. For a v7 transaction that value is the negated ZIP 248 fee delta the
+  proto specifies, because a v7's value pool deltas sum to zero.
+- A v7 transaction's post-quantum inputs and outputs (ZIP 273) go to `pqVin`
+  and `pqVout`, never `vin` and `vout`. `pqVout[j].index` is the output's
+  outpoint index: the transaction's legacy output count plus `j`.
 - `chainMetadata` = the parent tip record's sizes plus what the block commits.
   A domain `Block` carries no tree sizes, and asking the validator per block
   would be a round trip per block during sync.
@@ -92,8 +96,10 @@ over any `V: SequenceRead`: a store's durable view, or an `NfsPublication`'s
   `start` to `end`, both inclusive. `start > end` walks downward. The top is
   clamped to `tip`; a bottom past it is `ServeError::NotFound`. There is no
   length cap, because work is bounded per chunk.
-- `Pools::default()` = the shielded pools (no transparent), matching an empty
-  `poolTypes`. `Pools::ALL` = every pool. Pruning walks each record's protobuf
+- `Pools::default()` = the shielded pools (neither transparent pool), matching an
+  empty `poolTypes`. `Pools::ALL` = every pool, `Pools::NONE` = none.
+  `transparent` selects `vin` and `vout` only, `pq_transparent` selects `pqVin`
+  and `pqVout` only. Pruning walks each record's protobuf
   framing without decoding it. A transaction left with no pool component is
   dropped (lightwalletd's `FilterTxPool`); the block is always served.
 

@@ -1,16 +1,19 @@
 //! Transparent-address methods: utxos and balances from the index, `GetTaddressTransactions`
 //! (index names the txids, a validator supplies the bytes), all as of the served tip
+//!
+//! - an address = a legacy t-address or a PQ lookup address ([`decode_receiver`]), mixed freely
 
-use std::convert::Infallible;
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use zcash_address::{ConversionError, TryFromAddress, ZcashAddress};
 use zcash_protocol::consensus::NetworkType;
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 use zcash_script::script::Evaluable;
-use zcash_transparent::address::TransparentAddress;
 use zingod_grpc_snapshot::GrpcSnapshot;
-use zingod_index_transparent_address::{AddressUtxo, ServeError, TransparentAddressReader};
+use zingod_index_transparent_address::{
+    AddressUtxo, Receiver, ServeError, TransparentAddressReader,
+};
 use zingod_persistence::{OverlayView, PinnedView};
 use zingod_proto::proto::service;
 use zingod_source::ChainDataSource;
@@ -20,8 +23,8 @@ use futures::StreamExt as _;
 use http::Response;
 use tonic::{body::Body, Status};
 
+use super::address::{decode_receiver, encode_pq_lookup_address, MAX_ADDRESS_CHARS};
 use super::args;
-use super::info::chain_name;
 use crate::read_pool::ReadPool;
 use crate::wire::{self, frame, streamed_response, unary_response};
 
@@ -87,33 +90,39 @@ pub(crate) async fn get_taddress_transactions<S: ChainDataSource, V: PinnedView>
 
 /// Utxos of every requested address at or above `startHeight`, height order, capped at
 /// `maxEntries` (shared by `GetAddressUtxos` and its stream)
+///
+/// - receiver spelled twice (case, metadata items) = asked once, answered as first spelled
+/// - `maxEntries` bounds the index walk too (`first_utxos_of`), not only the reply
 async fn address_utxos<V: PinnedView>(
     address_index: AddressIndex<V>,
     request: &service::GetAddressUtxosArg,
 ) -> Result<Vec<service::GetAddressUtxosReply>, Status> {
     let from = args::height(request.start_height, "startHeight")?;
-    let addresses = request
-        .addresses
-        .iter()
-        .map(|encoded| parse_transparent_address(encoded, address_index.network))
-        .collect::<Result<Vec<_>, _>>()?;
+    let max_entries = usize::try_from(request.max_entries).expect("u32 fits usize");
+    let max_entries = NonZeroUsize::new(max_entries);
+    let network = address_index.network;
+    let mut asked: Vec<(&str, Receiver)> = Vec::new();
+    let mut seen = HashSet::new();
+    for encoded in &request.addresses {
+        let receiver = receiver(encoded, network)?;
+        if seen.insert(receiver) {
+            asked.push((encoded, receiver));
+        }
+    }
 
+    let receivers: Vec<Receiver> = asked.iter().map(|(_, receiver)| *receiver).collect();
     let reader = address_index.reader;
-    let (addresses, utxos_per_address) = address_index
-        .reads
-        .scan(move || {
-            let utxos = reader.utxos_of(&addresses, from);
-            (addresses, utxos)
-        })
-        .await?;
-    let utxos_per_address = utxos_per_address.map_err(serve_error_status)?;
+    let walk = address_index.reads.scan(move || match max_entries {
+        Some(max_entries) => reader.first_utxos_of(&receivers, from, max_entries),
+        None => reader.utxos_of(&receivers, from),
+    });
+    let utxos_per_receiver = walk.await?.map_err(serve_error_status)?;
 
     let mut address_utxos = Vec::new();
-    for ((encoded, address), utxos) in
-        request.addresses.iter().zip(&addresses).zip(utxos_per_address)
-    {
+    for ((encoded, receiver), utxos) in asked.iter().zip(utxos_per_receiver) {
+        let owner = utxo_owner(encoded, receiver, network);
         for utxo in &utxos {
-            address_utxos.push(address_utxo_message(encoded, address, utxo));
+            address_utxos.push(address_utxo_message(&owner, utxo));
         }
     }
 
@@ -121,24 +130,23 @@ async fn address_utxos<V: PinnedView>(
     address_utxos.sort_by(|left, right| {
         (left.height, &left.txid, left.index).cmp(&(right.height, &right.txid, right.index))
     });
-    if request.max_entries > 0 {
-        let max_entries = usize::try_from(request.max_entries).expect("u32 fits usize");
-        address_utxos.truncate(max_entries);
+    if let Some(max_entries) = max_entries {
+        address_utxos.truncate(max_entries.get());
     }
     Ok(address_utxos)
 }
 
-/// Sum over the distinct parsed addresses (a repeated address counts once)
+/// Sum over the distinct receivers (a repeated address counts once, however it is spelled)
 ///
 /// - sum past `MAX_MONEY` = `FAILED_PRECONDITION`, as [`serve_error_status`]
 async fn total_balance<V: PinnedView>(
     address_index: AddressIndex<V>,
     addresses: &[String],
 ) -> Result<service::Balance, Status> {
-    let distinct: Vec<TransparentAddress> = addresses
+    let distinct: Vec<Receiver> = addresses
         .iter()
-        .map(|encoded| parse_transparent_address(encoded, address_index.network))
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+        .map(|encoded| receiver(encoded, address_index.network))
+        .collect::<Result<HashSet<_>, _>>()?
         .into_iter()
         .collect();
 
@@ -156,7 +164,7 @@ async fn address_txids<V: PinnedView>(
     address_index: AddressIndex<V>,
     filter: service::TransparentAddressBlockFilter,
 ) -> Result<Vec<zcash_protocol::TxId>, Status> {
-    let address = parse_transparent_address(&filter.address, address_index.network)?;
+    let receiver = receiver(&filter.address, address_index.network)?;
     let range = filter.range.ok_or_else(|| Status::invalid_argument("range is required"))?;
     let bound = |id: Option<service::BlockId>, field: &str| {
         let id =
@@ -166,7 +174,7 @@ async fn address_txids<V: PinnedView>(
     let (start, end) = args::ordered(bound(range.start, "start")?, bound(range.end, "end")?)?;
 
     let reader = address_index.reader;
-    let touching = address_index.reads.scan(move || reader.transactions(&address, start, end));
+    let touching = address_index.reads.scan(move || reader.transactions(&receiver, start, end));
     touching.await?.map_err(serve_error_status)
 }
 
@@ -203,64 +211,56 @@ fn serve_error_status(error: ServeError) -> Status {
     }
 }
 
-/// Only `network`'s encodings (index keys = `[kind][hash160]`: a foreign encoding would
-/// answer from this network's rows)
-fn parse_transparent_address(
+/// `encoded` → its [`Receiver`], a rejection = `INVALID_ARGUMENT` naming the address
+///
+/// - named by its first `MAX_ADDRESS_CHARS` (an over-long string never fills the status trailer)
+fn receiver(encoded: &str, network: NetworkType) -> Result<Receiver, Status> {
+    decode_receiver(encoded, network).map_err(|rejected| {
+        let named: String = encoded.chars().take(MAX_ADDRESS_CHARS).collect();
+        Status::invalid_argument(format!("address {named}: {rejected}"))
+    })
+}
+
+/// Per-receiver fields of its every `GetAddressUtxosReply` (the rest left default)
+///
+/// - legacy: address as the client spelled it, its `scriptPubKey` rebuilt, no `pq`
+/// - PQ: canonical lookup address, no script, `pq` present (format 0 = proto3 default, so presence
+///   is the client's test)
+fn utxo_owner(
     encoded: &str,
+    receiver: &Receiver,
     network: NetworkType,
-) -> Result<TransparentAddress, Status> {
-    let invalid = |reason: String| Status::invalid_argument(format!("address {encoded}: {reason}"));
-
-    encoded
-        .parse::<ZcashAddress>()
-        .map_err(|error| invalid(error.to_string()))?
-        .convert_if_network::<Transparent>(network)
-        .map(|Transparent(address)| address)
-        .map_err(|error| match error {
-            ConversionError::IncorrectNetwork { expected, actual } => invalid(format!(
-                "a {} address, and this index is {}",
-                chain_name(actual),
-                chain_name(expected)
-            )),
-            _ => invalid("not a transparent address".to_owned()),
-        })
-}
-
-/// P2PKH or P2SH encoding only (TEX, shielded, unified = unsupported)
-struct Transparent(TransparentAddress);
-
-impl TryFromAddress for Transparent {
-    type Error = Infallible;
-
-    fn try_from_transparent_p2pkh(
-        _: NetworkType,
-        data: [u8; 20],
-    ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(TransparentAddress::PublicKeyHash(data)))
-    }
-
-    fn try_from_transparent_p2sh(
-        _: NetworkType,
-        data: [u8; 20],
-    ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(TransparentAddress::ScriptHash(data)))
+) -> service::GetAddressUtxosReply {
+    match receiver {
+        Receiver::Address(address) => service::GetAddressUtxosReply {
+            address: encoded.to_owned(),
+            script: address.script().to_bytes(),
+            ..Default::default()
+        },
+        Receiver::Pq(lock) => service::GetAddressUtxosReply {
+            address: encode_pq_lookup_address(lock.scheme, &lock.commitment, network),
+            pq: Some(service::PqOutputData {
+                format: u32::from(lock.format.to_byte()),
+                scheme: u32::from(lock.scheme.to_byte()),
+                commitment: lock.commitment.as_bytes().to_vec(),
+            }),
+            ..Default::default()
+        },
     }
 }
 
-/// Domain utxo → wire `GetAddressUtxosReply` (address as the client spelled it)
+/// Domain utxo → wire `GetAddressUtxosReply` of `owner` ([`utxo_owner`])
 fn address_utxo_message(
-    encoded: &str,
-    address: &TransparentAddress,
+    owner: &service::GetAddressUtxosReply,
     utxo: &AddressUtxo,
 ) -> service::GetAddressUtxosReply {
     service::GetAddressUtxosReply {
-        address: encoded.to_owned(),
         txid: utxo.outpoint.hash().to_vec(),
         index: i32::try_from(utxo.outpoint.n())
             .expect("stored vout < 2^31 (outputs per tx bounded by MAX_BLOCK_BYTES)"),
-        script: address.script().to_bytes(),
         value_zat: i64::from(ZatBalance::from(utxo.value)),
         height: u64::from(utxo.height),
+        ..owner.clone()
     }
 }
 
@@ -331,6 +331,7 @@ mod tests {
             script: alice.0 .0.clone(),
             value_zat,
             height,
+            pq: None,
         };
         let alices = vec![utxo(first, 500, 2), utxo(second, 370, 3)];
 
@@ -449,6 +450,120 @@ mod tests {
             assert_eq!(status.code(), Code::Ok, "{method:?}: {status:?}");
             let streamed = decode_frames::<service::RawTransaction>(&chunks.concat());
             assert_eq!(streamed, alices, "{method:?}: alice's 2, height order, validator bytes");
+        }
+        cancel.cancel();
+    }
+
+    /// PQ lookup address (ZIP 273 lock `cc…cc` under Bonsai), asked in uppercase
+    ///
+    /// - 1: coinbase funds the miner 1,000
+    /// - 2: a v7 pays alice 300 (outpoint 0) and the lock 400 + 200 (outpoints 1, 2)
+    /// - 3: a v7 spends outpoint 2 by a post-quantum input, pays the lock 150 (outpoint 0)
+    /// - utxos: canonical address, no script, `pq` present, beside alice's legacy one
+    /// - utxos + balance: the lock once, however spelled
+    /// - history of 3..=3 = the spend of an output created before the range, once
+    #[tokio::test]
+    async fn a_pq_lookup_address_answers_its_locks_utxos_balance_and_history() {
+        use zcash_transparent::bundle::pq;
+        use zingod_primitives::types::PqLock;
+        use zingod_source::testing::raw_v7_transparent;
+
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
+        let canonical = super::encode_pq_lookup_address(lock.scheme, &lock.commitment, MAINNET);
+        let shouted = canonical.to_uppercase();
+        let (alice, miner) = (p2pkh([0x00; 20]), p2pkh([0x33; 20]));
+        let mut chain = MockChain::regtest().network(MAINNET);
+        let funded = chain.mine(|b| b.coinbase(|c| c.pay(&miner, 1_000)));
+        let (funding, funding_raw) = raw_v7_transparent(
+            &[chain.output(funded, 0, 0)],
+            &[(&alice, 300)],
+            &[],
+            &[(lock, 400), (lock, 200)],
+            100,
+        );
+        chain.mine(|b| b.raw_tx(funding_raw.clone()));
+        let locked = OutPoint::new(funding.into(), 2);
+        let (moving, moving_raw) = raw_v7_transparent(&[], &[], &[locked], &[(lock, 150)], 50);
+        let tip = chain.mine(|b| b.raw_tx(moving_raw.clone()));
+        let node = chain.validator(tip);
+        let indexes = [IndexKind::TransparentAddress];
+        let (routes, balancing, _never_polled) = routes_over(&node, MAINNET, &indexes);
+        let views = vec![indexed(IndexKind::TransparentAddress, &chain, tip)];
+        let grpc_snapshots =
+            fixed_snapshots(&chain, tip, views, TrustedValidatorSet::default(), &[]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(balancing.run(cancel.child_token()));
+        let mut router = dispatch(crate::service::RouteDeps { grpc_snapshots, ..routes });
+        let mut call = async |method, message: Vec<u8>| {
+            let response = router.call(framed_request(method, message.into())).await;
+            let (chunks, status) = answer(response.expect("infallible")).await;
+            assert_eq!(status.code(), Code::Ok, "{method:?}: {status:?}");
+            chunks.concat()
+        };
+
+        let utxos_arg = service::GetAddressUtxosArg {
+            addresses: vec![shouted.clone(), canonical.clone(), ALICE.to_owned()],
+            start_height: 0,
+            max_entries: 0,
+        };
+        let listed = call(Method::GetAddressUtxos, utxos_arg.encode_to_vec()).await;
+        let locked =
+            |txid: zcash_protocol::TxId, index, value_zat, height| service::GetAddressUtxosReply {
+                address: canonical.clone(),
+                txid: txid.as_ref().to_vec(),
+                index,
+                script: Vec::new(),
+                value_zat,
+                height,
+                pq: Some(service::PqOutputData {
+                    format: 0,
+                    scheme: 1,
+                    commitment: vec![0xcc; 32],
+                }),
+            };
+        let alices = service::GetAddressUtxosReply {
+            address: ALICE.to_owned(),
+            txid: funding.as_ref().to_vec(),
+            index: 0,
+            script: alice.0 .0.clone(),
+            value_zat: 300,
+            height: 2,
+            pq: None,
+        };
+        let unspent = vec![alices, locked(funding, 1, 400, 2), locked(moving, 0, 150, 3)];
+        let listed = decode_frames::<service::GetAddressUtxosReplyList>(&listed);
+        assert_eq!(
+            listed,
+            [service::GetAddressUtxosReplyList { address_utxos: unspent }],
+            "GetAddressUtxos [LOCK, lock, alice]: the lock once, height order, outpoint 2 spent"
+        );
+
+        let both_spellings =
+            service::AddressList { addresses: vec![shouted.clone(), canonical.clone()] };
+        let balance = call(Method::GetTaddressBalance, both_spellings.encode_to_vec()).await;
+        let balance = decode_frames::<service::Balance>(&balance);
+        assert_eq!(balance, [service::Balance { value_zat: 550 }], "400 + 150, the lock once");
+
+        let funds = service::RawTransaction { data: funding_raw.into(), height: 2 };
+        let moves = service::RawTransaction { data: moving_raw.into(), height: 3 };
+        let ranges = [("2..=3", 2, vec![funds, moves.clone()]), ("3..=3", 3, vec![moves])];
+        for (range, start, touching) in ranges {
+            let at = |height| Some(service::BlockId { height, hash: Vec::new() });
+            let filter = service::TransparentAddressBlockFilter {
+                address: shouted.clone(),
+                range: Some(service::BlockRange {
+                    start: at(start),
+                    end: at(3),
+                    pool_types: Vec::new(),
+                }),
+            };
+            let streamed = call(Method::GetTaddressTransactions, filter.encode_to_vec()).await;
+            let streamed = decode_frames::<service::RawTransaction>(&streamed);
+            assert_eq!(streamed, touching, "GetTaddressTransactions {range}: each tx once");
         }
         cancel.cancel();
     }

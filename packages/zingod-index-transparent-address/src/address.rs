@@ -118,7 +118,7 @@ impl From<&PqLock> for PqKey {
 }
 
 /// Whose receives a query asks for: a legacy address, or a ZIP 273 post-quantum lock
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Receiver {
     Address(TransparentAddress),
     Pq(PqLock),

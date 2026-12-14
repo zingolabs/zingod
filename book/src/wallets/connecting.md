@@ -34,7 +34,9 @@ validators are unreachable.
 | `estimatedHeight`               | the best block Zingod has verified; higher than `blockHeight` while syncing |
 | `consensusBranchId`             | the consensus branch at `blockHeight`                                  |
 | `upgradeName`, `upgradeHeight`  | the next network upgrade after `blockHeight`, or empty and 0           |
-| `lightwalletProtocolVersion`    | the [protocol release](protocol.md) Zingod implements                  |
+| `lightwalletProtocolVersion`    | the newest [protocol release](protocol.md) Zingod implements           |
+| `pqCompactSupport`              | true when the operator has the compact-block index enabled             |
+| `pqTransparentSupport`          | true when the operator has the transparent-address index enabled       |
 
 ## Server reflection
 

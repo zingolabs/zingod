@@ -16,7 +16,7 @@ pub use reader::CompactBlockReader;
 pub use serve::{RangeCursor, ServeError};
 pub use writer::{fold, CompactBlockIndexWriter};
 
-const FORMAT: u16 = 1;
+const FORMAT: u16 = 2;
 
 const TABLES: Tables = Tables::new(&[BLOCKS], &[]);
 

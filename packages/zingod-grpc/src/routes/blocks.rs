@@ -399,6 +399,80 @@ mod tests {
         assert_eq!(blocks, [(2, 2, 1, 0)], "[TRANSPARENT]: coinbase kept, orchard dropped");
     }
 
+    /// Block 2 = coinbase, a v7 paying 1 legacy + 2 post-quantum outputs from a legacy input, a v7
+    /// spending the second of those to 1 post-quantum output (ZIP 273)
+    ///
+    /// - `GetBlock`: both lists whole, each `pqVout` under its outpoint index
+    /// - `GetBlockRange`: `pqVin` / `pqVout` only for `PQ_TRANSPARENT`, `vin` / `vout` only for
+    ///   `TRANSPARENT`, a tx left empty dropped
+    #[tokio::test]
+    async fn post_quantum_inputs_and_outputs_are_served_whole_by_get_block_and_by_pool_in_ranges() {
+        use prost::Message as _;
+        use tower::Service as _;
+        use zcash_transparent::bundle::{pq, OutPoint};
+        use zingod_primitives::types::PqLock;
+        use zingod_proto::proto::compact_formats::{CompactBlock, CompactTx};
+        use zingod_proto::proto::service::{BlockId, BlockRange, PoolType};
+        use zingod_source::testing::{p2pkh, raw_v7_transparent};
+
+        let alice = p2pkh([0xaa; 20]);
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
+        let mut chain = MockChain::regtest().network(MAINNET);
+        let one = chain.mine(|b| b.coinbase(|c| c.pay(&alice, 1_000)));
+        let funded = chain.output(one, 0, 0);
+        let (funding, funding_raw) =
+            raw_v7_transparent(&[funded], &[(&alice, 300)], &[], &[(lock, 400), (lock, 200)], 100);
+        let locked = OutPoint::new(funding.into(), 2);
+        let (_, moving_raw) = raw_v7_transparent(&[], &[], &[locked], &[(lock, 150)], 50);
+        let tip = chain
+            .mine(|b| b.coinbase(|c| c.pay(&alice, 625)).raw_tx(funding_raw).raw_tx(moving_raw));
+        let views = vec![indexed(IndexKind::CompactBlock, &chain, tip)];
+        let snapshots = fixed_snapshots(&chain, tip, views, TrustedValidatorSet::default(), &[]);
+        let mut router = dispatch(routes_serving(MAINNET, &[IndexKind::CompactBlock], snapshots));
+        let mut block_2 = async |method, pools: &[PoolType]| {
+            let id = BlockId { height: 2, hash: Vec::new() };
+            let pool_types = pools.iter().map(|&pool| i32::from(pool)).collect();
+            let message = match method {
+                Method::GetBlock => id.encode_to_vec(),
+                _ => BlockRange { start: Some(id.clone()), end: Some(id), pool_types }
+                    .encode_to_vec(),
+            };
+            let response = router.call(framed_request(method, message.into())).await;
+            let (chunks, status) = answer(response.expect("infallible")).await;
+            assert_eq!(status.code(), Code::Ok, "{method:?} {pools:?}: {status:?}");
+            let blocks = decode_frames::<CompactBlock>(&chunks.concat());
+            let [block] = <[CompactBlock; 1]>::try_from(blocks)
+                .unwrap_or_else(|blocks| panic!("{method:?}: one block, got {}", blocks.len()));
+            // per tx: (slot, vin, vout, pqVin prevout indexes, pqVout (index, value)s)
+            let shape = |tx: &CompactTx| {
+                let spent: Vec<_> = tx.pq_vin.iter().map(|input| input.prevout_index).collect();
+                let locked: Vec<_> = tx.pq_vout.iter().map(|out| (out.index, out.value)).collect();
+                (tx.index, tx.vin.len(), tx.vout.len(), spent, locked)
+            };
+            block.vtx.iter().map(shape).collect::<Vec<_>>()
+        };
+        let coinbase = (0, 0, 1, vec![], vec![]);
+        let funding_whole = (1, 1, 1, vec![], vec![(1, 400), (2, 200)]);
+        let funding_legacy = (1, 1, 1, vec![], vec![]);
+        let funding_pq = (1, 0, 0, vec![], vec![(1, 400), (2, 200)]);
+        let moving = (2, 0, 0, vec![2], vec![(0, 150)]);
+
+        #[rustfmt::skip]
+        let cases = [
+            ("GetBlock: everything",        Method::GetBlock,      vec![],                        vec![coinbase.clone(), funding_whole, moving.clone()]),
+            ("no poolTypes: shielded",      Method::GetBlockRange, vec![],                        vec![]),
+            ("[TRANSPARENT]: legacy only",  Method::GetBlockRange, vec![PoolType::Transparent],   vec![coinbase, funding_legacy]),
+            ("[PQ_TRANSPARENT]: no legacy", Method::GetBlockRange, vec![PoolType::PqTransparent], vec![funding_pq, moving]),
+        ];
+        for (case, method, pools, txs) in cases {
+            assert_eq!(block_2(method, &pools).await, txs, "{case}");
+        }
+    }
+
     /// Refused at the boundary: never reaches the index's asserts
     #[tokio::test]
     async fn a_malformed_range_is_invalid_argument_before_any_read() {

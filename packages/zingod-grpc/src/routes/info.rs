@@ -11,15 +11,18 @@ use zcash_protocol::consensus::{
 };
 use zingod_grpc_snapshot::{GrpcSnapshot, Lightd, Unavailable};
 use zingod_proto::proto::service::{self, LightdInfo};
+use zingod_sync::IndexKind;
 
 use crate::wire::{self, frame, unary_response};
 
+/// - `indexes` = the configured ones (`RouteDeps::indexes`)
 pub(crate) fn get_lightd_info<V>(
     grpc_snapshot: &GrpcSnapshot<V>,
     network: NetworkType,
     version: &str,
+    indexes: &[IndexKind],
 ) -> Result<Response<Body>, Status> {
-    let lightd_info = lightd_info(grpc_snapshot, network, version)?;
+    let lightd_info = lightd_info(grpc_snapshot, network, version, indexes)?;
     Ok(unary_response(frame(&lightd_info)))
 }
 
@@ -36,13 +39,22 @@ fn lightd_info<V>(
     grpc_snapshot: &GrpcSnapshot<V>,
     network: NetworkType,
     version: &str,
+    indexes: &[IndexKind],
 ) -> Result<LightdInfo, Status> {
     let lightd = grpc_snapshot.lightd().map_err(wire::unavailable)?;
-    Ok(lightd_info_message(lightd, network, version))
+    Ok(lightd_info_message(lightd, network, version, indexes))
 }
 
 /// Served tips + schedule → wire `LightdInfo`
-fn lightd_info_message(lightd: Lightd, network: NetworkType, version: &str) -> LightdInfo {
+///
+/// - `pqTransparentSupport` = the transparent-address index on (off: its methods `UNIMPLEMENTED`)
+/// - `pqCompactSupport` always: every compact method that answers carries `pqVin` / `pqVout`
+fn lightd_info_message(
+    lightd: Lightd,
+    network: NetworkType,
+    version: &str,
+    indexes: &[IndexKind],
+) -> LightdInfo {
     let schedule = lightd.schedule;
     let next = UPGRADES_IN_ORDER
         .iter()
@@ -65,6 +77,8 @@ fn lightd_info_message(lightd: Lightd, network: NetworkType, version: &str) -> L
         upgrade_name: next.map_or_else(String::new, |(upgrade, _)| upgrade.to_string()),
         upgrade_height: next.map_or(0, |(_, at)| u64::from(at)),
         lightwallet_protocol_version: zingod_proto::LIGHTWALLET_PROTOCOL_VERSION.to_string(),
+        pq_transparent_support: indexes.contains(&IndexKind::TransparentAddress),
+        pq_compact_support: indexes.contains(&IndexKind::CompactBlock),
         ..Default::default()
     }
 }
@@ -126,6 +140,8 @@ mod tests {
             sapling_activation_height: 419_200,
             estimated_height: 3_600_000,
             lightwallet_protocol_version: zingod_proto::LIGHTWALLET_PROTOCOL_VERSION.to_owned(),
+            pq_transparent_support: true,
+            pq_compact_support: true,
             ..Default::default()
         };
         // mainnet schedules no NU8 yet (ZIP 280): one scheduled as a validator would list it
@@ -167,14 +183,15 @@ mod tests {
         for (case, schedule, served, expected) in cases {
             let lightd = Lightd { served: at(served), best: at(3_600_000), schedule };
 
-            let info = lightd_info_message(lightd, NetworkType::Main, "1.0.0-test");
+            let indexes = [IndexKind::CompactBlock, IndexKind::TransparentAddress];
+            let info = lightd_info_message(lightd, NetworkType::Main, "1.0.0-test", &indexes);
 
             assert_eq!(info, expected, "{case}: served {served}, best 3,600,000");
         }
     }
 
     /// Validator never polled (no holder, ever); the chain's schedule = every upgrade through NU6.3
-    /// from 1
+    /// from 1; no index configured
     #[tokio::test(start_paused = true)]
     async fn lightd_info_answers_once_served_with_no_validator_holding_the_tip() {
         use zingod_source::testing::within;
@@ -185,7 +202,10 @@ mod tests {
         let (mut routes, _never_driven, _never_merged) = routes_over(&node, MAINNET, &[]);
         let (publisher, nfs) = published(&mut routes);
         let grpc_snapshots = routes.grpc_snapshots.clone();
-        let info = || lightd_info(&grpc_snapshots.load(), NetworkType::Main, routes.version);
+        let info = || {
+            let (version, indexes) = (routes.version, &routes.indexes);
+            lightd_info(&grpc_snapshots.load(), NetworkType::Main, version, indexes)
+        };
         let refusal = || info().err().map(|status| (status.code(), status.message().to_owned()));
         let cancel = tokio_util::sync::CancellationToken::new();
         tokio::spawn(publisher.run(cancel.clone()));
@@ -213,9 +233,12 @@ mod tests {
             estimated_height: 7,
             block_height: 5,
             lightwallet_protocol_version: zingod_proto::LIGHTWALLET_PROTOCOL_VERSION.to_owned(),
+            pq_transparent_support: false,
+            pq_compact_support: false,
             ..Default::default()
         };
-        assert_eq!(info().ok(), Some(expected), "best 7, NU6.3's branch at 5, 5 served");
+        let expectation = "best 7, NU6.3's branch at 5, 5 served, no index so neither pq flag";
+        assert_eq!(info().ok(), Some(expected), "{expectation}");
         cancel.cancel();
     }
 
