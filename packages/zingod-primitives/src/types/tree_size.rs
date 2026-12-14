@@ -100,6 +100,8 @@ mod tests {
         };
         let tx = |PerPool { sapling, orchard, ironwood }: &PerPool<usize>| Transaction {
             txid: TxId::from_bytes([0; 32]),
+            expiry_height: None,
+            branch: None,
             transparent: Default::default(),
             sprout: Default::default(),
             sapling: SaplingData { outputs: vec![output.clone(); *sapling], ..Default::default() },

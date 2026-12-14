@@ -25,6 +25,7 @@ use zingod_traffic::TrustedValidatorId;
 
 use crate::admission::NextBlock;
 use crate::chain_view_core::ChainViewCore;
+use crate::chain_view_snapshot::Unmined;
 use crate::listings::LISTING_FRESH;
 use crate::observation_merge::{Reading, Sighted, TrustedValidatorReport};
 use crate::peer_mempool::judge;
@@ -205,7 +206,7 @@ struct Run {
     tip: BlockRef,
     peers: Vec<SocketAddr>,
     byzantine: Vec<bool>,
-    txs: Vec<(TxId, Bytes)>,
+    txs: Vec<Unmined>,
     utxos: Ledger,
     start: Instant,
     clock: Duration,
@@ -224,11 +225,11 @@ impl Run {
     }
 
     fn txid(&self, tx: Tx) -> TxId {
-        self.txs[tx as usize].0
+        self.txs[tx as usize].txid()
     }
 
     fn tx(&self, txid: &TxId) -> Tx {
-        TXS[self.txs.iter().position(|(t, _)| t == txid).expect("one of the case's")]
+        TXS[self.txs.iter().position(|tx| tx.txid() == *txid).expect("one of the case's")]
     }
 
     fn id(&self, tx: Tx) -> PeerTxId {
@@ -247,7 +248,7 @@ impl Run {
                 self.core.apply(*validator, report);
                 let sighted = |tx: &Tx| Sighted {
                     txid: self.txid(*tx),
-                    raw: Some(self.txs[*tx as usize].1.clone()),
+                    fetched: Some(self.txs[*tx as usize].clone()),
                     fee: Zatoshis::from_u64(tx.fee()).expect("in supply"),
                 };
                 let listing = listed.iter().map(sighted).collect();
@@ -280,8 +281,7 @@ impl Run {
                 self.oracle.settle(true);
             }
             Move::Send { tx } => {
-                let (txid, raw) = self.txs[*tx as usize].clone();
-                self.core.mark_ours(txid, raw);
+                self.core.mark_ours(self.txs[*tx as usize].clone());
                 let held = self.oracle.held.entry(*tx);
                 held.or_insert(Held { fee: None, quorum: false, ours: false }).ours = true;
             }
@@ -296,12 +296,15 @@ impl Run {
         let candidates = self.core.apply_listings(real.collect(), now);
         let view = self.core.current();
         let next = NextBlock::above(self.tip.height, &self.chain.schedule().upgrades);
-        let fetched = candidates.into_iter().map(|(id, raw)| {
+        let fetched = candidates.into_iter().map(|(id, held)| {
             let tx = self.tx(&id.txid);
-            (id, raw.unwrap_or_else(|| self.txs[tx as usize].1.clone()))
+            (id, Ok(held.unwrap_or_else(|| self.txs[tx as usize].clone())))
         });
         let judged = judge(&view, &self.utxos, next, fetched.collect());
-        let admitted = judged.into_iter().filter_map(|(id, raw, fee)| Some((id, raw, fee.ok()?)));
+        let admitted = judged.into_iter().filter_map(|(id, priced)| {
+            let (transaction, fee) = priced.ok()?;
+            Some((id, transaction, fee))
+        });
         self.core.admit_by_quorum(admitted.collect());
 
         // oracle: listings, retention + drop, then admission against the held set before it
@@ -347,7 +350,7 @@ impl Run {
             .mempool
             .iter()
             .map(|(txid, sighting)| {
-                let fee = sighting.entry(*txid).fee.map(Zatoshis::into_u64);
+                let fee = sighting.entry().fee.map(Zatoshis::into_u64);
                 (self.tx(txid), Held { fee, quorum: sighting.quorum(), ours: sighting.ours() })
             })
             .collect();
@@ -436,7 +439,8 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
         round: None,
         held: BTreeMap::new(),
     };
-    let txs = txs.into_iter().map(|(txid, raw)| (txid, Bytes::from(raw))).collect();
+    let decoded = |(_, raw): (TxId, Vec<u8>)| Unmined::decode(Bytes::from(raw)).expect("decodes");
+    let txs = txs.into_iter().map(decoded).collect();
     let byzantine = case.peers.iter().map(|peer| peer.byzantine).collect();
     let start = Instant::now();
     let mut run = Run {

@@ -15,8 +15,8 @@ use crate::wire::{self, frame, streamed_response};
 /// `GetMempoolTx`: servable mempool minus what the client holds, compacted
 ///
 /// - Materialised, not lazy (CPU over in-memory bytes)
-/// - consensus parse once per entry ([`Projection`](zingod_chainview::Projection), slot 0, every
-///   pool)
+/// - compacted once per entry ([`Projection`](zingod_chainview::Projection), slot 0, every pool)
+///   from its held decode
 /// - per request: only the slot and the pool selection, over the cached bytes
 /// - transaction the selection leaves with no component dropped, as from a block
 ///   ([`project_tx_at`]), slots stay the listing's
@@ -32,11 +32,10 @@ pub(crate) fn get_mempool_tx<V>(
     let mut compact_txs = Vec::new();
     for (slot, entry) in (0u64..).zip(unknown_to_client) {
         let every_pool = entry.projection.get_or_render(|| {
-            let parsed = zingod_source::decode_transaction(&entry.raw)
-                .map_err(|failed| Status::internal(format!("mempool transaction: {failed}")))?;
-            let compact_tx = zingod_index_compact_block::compact_tx(0, &parsed, entry.fee);
-            Ok::<_, Status>(bytes::Bytes::from(prost::Message::encode_to_vec(&compact_tx)))
-        })?;
+            let tx = entry.transaction.tx();
+            let compact_tx = zingod_index_compact_block::compact_tx(0, tx, entry.fee);
+            bytes::Bytes::from(prost::Message::encode_to_vec(&compact_tx))
+        });
         compact_txs.extend(project_tx_at(&every_pool, slot, pools));
     }
     Ok(streamed_response(compact_txs))
@@ -68,7 +67,7 @@ pub(crate) fn get_mempool_stream<V>(
 
 /// Unmined by construction (wire spells that `height: 0`)
 pub(super) fn unmined(entry: &MempoolEntry) -> service::RawTransaction {
-    service::RawTransaction { data: entry.raw.clone(), height: 0 }
+    service::RawTransaction { data: entry.transaction.raw().clone(), height: 0 }
 }
 
 #[cfg(test)]
@@ -319,10 +318,8 @@ mod tests {
         let unrendered = || {
             let pinned = live.chain_view.subscriber().current();
             let mempool = pinned.mempool().expect("tip held");
-            let unrendered = mempool
-                .entries()
-                .filter(|e| e.projection.get_or_render(|| Err::<Bytes, ()>(())).is_err());
-            unrendered.map(|entry| entry.txid).collect::<Vec<_>>()
+            let unrendered = mempool.entries().filter(|e| e.projection.rendered().is_none());
+            unrendered.map(|entry| entry.txid()).collect::<Vec<_>>()
         };
         let every_pool = vec![1, 2, 3, 4, 5];
         let parts = |which: &str| match which {

@@ -2,7 +2,8 @@
 //!
 //! - `imbl` collections (republish per merge = `O(1)` clone, structural sharing)
 //! - reader: one `ArcSwap` load per request or stream (a mid-stream merge never splices two views)
-//! - raw bytes only, never decoded (parsing = the wire adapter's, `zingod-proto` never reaches here)
+//! - mempool transactions decoded once, at ingest ([`Unmined`]); wire encoding = the adapter's
+//!   (`zingod-proto` never reaches here)
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -14,7 +15,8 @@ use tokio::time::Instant;
 use zcash_protocol::value::Zatoshis;
 use zcash_protocol::{BlockHash, TxId};
 use zingod_header_chain::HeaderChainSnapshot;
-use zingod_primitives::types::{BlockRef, FinalityDepth};
+use zingod_primitives::types::{BlockRef, FinalityDepth, Transaction};
+use zingod_source::{decode_transaction, DecodeError};
 use zingod_traffic::{Health, TrustedValidatorId};
 
 use crate::alarm_thresholds::FINALITY_PAUSE;
@@ -22,34 +24,65 @@ use crate::listings::Listings;
 use crate::telemetry::Alarms;
 use crate::trusted_validators::{Agreement, TrustedValidatorMeta, TrustedValidatorSet};
 
+/// One unconfirmed transaction's bytes with their decode (held ⇒ decodable, decoded once)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmined {
+    tx: Arc<Transaction>,
+    raw: Bytes,
+}
+
+impl Unmined {
+    pub fn decode(raw: Bytes) -> Result<Self, DecodeError> {
+        let tx = Arc::new(decode_transaction(&raw)?);
+        Ok(Self { tx, raw })
+    }
+
+    pub fn tx(&self) -> &Transaction {
+        &self.tx
+    }
+
+    pub fn raw(&self) -> &Bytes {
+        &self.raw
+    }
+
+    pub fn txid(&self) -> TxId {
+        self.tx.txid
+    }
+}
+
 /// One unconfirmed transaction, as served
 ///
 /// - `fee` = a validator's listing, or ours from the served UTXO set (a peer quorum's)
 /// - `fee: None` = our own broadcast, not yet listed or admitted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolEntry {
-    pub txid: TxId,
-    pub raw: Bytes,
+    pub transaction: Unmined,
     pub fee: Option<Zatoshis>,
     pub projection: Projection,
 }
 
-/// Serving layer's encoding of one (`raw`, `fee`): rendered once, shared per `ChainViewSnapshot`
-/// holding the sighting (`GetMempoolTx` = consensus parse per tx otherwise, per request)
+impl MempoolEntry {
+    pub fn txid(&self) -> TxId {
+        self.transaction.txid()
+    }
+}
+
+/// Serving layer's encoding of one (transaction, `fee`): rendered once, shared per
+/// `ChainViewSnapshot` holding the sighting
 ///
 /// - cache, never identity: always equal
 #[derive(Debug, Clone, Default)]
 pub struct Projection(Arc<OnceLock<Bytes>>);
 
 impl Projection {
-    /// - racing first readers may both render (same bytes, one kept)
-    /// - failed render never kept
-    pub fn get_or_render<E>(&self, render: impl FnOnce() -> Result<Bytes, E>) -> Result<Bytes, E> {
-        if let Some(rendered) = self.0.get() {
-            return Ok(rendered.clone());
-        }
-        let rendered = render()?;
-        Ok(self.0.get_or_init(|| rendered).clone())
+    /// Racing first readers may both render (same bytes, one kept)
+    pub fn get_or_render(&self, render: impl FnOnce() -> Bytes) -> Bytes {
+        self.0.get_or_init(render).clone()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rendered(&self) -> Option<Bytes> {
+        self.0.get().cloned()
     }
 }
 
@@ -104,26 +137,26 @@ pub(crate) struct Sighting {
     trusted: TrustedValidatorSet,
     quorum: bool,
     ours: bool,
-    raw: Bytes,
+    transaction: Unmined,
     fee: Option<Zatoshis>,
     projection: Projection,
 }
 
 impl Sighting {
     /// Listed (trusted or quorum) with its fee
-    pub(crate) fn priced(raw: Bytes, fee: Zatoshis) -> Self {
+    pub(crate) fn priced(transaction: Unmined, fee: Zatoshis) -> Self {
         let (trusted, projection) = (TrustedValidatorSet::default(), Projection::default());
-        Self { trusted, quorum: false, ours: false, raw, fee: Some(fee), projection }
+        Self { trusted, quorum: false, ours: false, transaction, fee: Some(fee), projection }
     }
 
     /// Relayed by us, before any listing prices it
-    pub(crate) fn relayed(raw: Bytes) -> Self {
+    pub(crate) fn relayed(transaction: Unmined) -> Self {
         let (trusted, projection) = (TrustedValidatorSet::default(), Projection::default());
-        Self { trusted, quorum: false, ours: true, raw, fee: None, projection }
+        Self { trusted, quorum: false, ours: true, transaction, fee: None, projection }
     }
 
-    pub(crate) fn raw(&self) -> &Bytes {
-        &self.raw
+    pub(crate) fn transaction(&self) -> &Unmined {
+        &self.transaction
     }
 
     /// First known fee kept (a fee = f(tx, its prevouts): every validator lists the same one)
@@ -136,9 +169,9 @@ impl Sighting {
         }
     }
 
-    pub(crate) fn entry(&self, txid: TxId) -> MempoolEntry {
-        let projection = self.projection.clone();
-        MempoolEntry { txid, raw: self.raw.clone(), fee: self.fee, projection }
+    pub(crate) fn entry(&self) -> MempoolEntry {
+        let (transaction, projection) = (self.transaction.clone(), self.projection.clone());
+        MempoolEntry { transaction, fee: self.fee, projection }
     }
 
     /// Trusted validators listing it now
@@ -271,7 +304,7 @@ impl ChainViewSnapshot {
         let empty = OrdMap::new();
         let before = since.map_or(&empty, |since| &since.mempool);
         let added = before.diff(&self.mempool).filter_map(|change| match change {
-            DiffItem::Add(txid, now) => Some(now.entry(*txid)),
+            DiffItem::Add(_, now) => Some(now.entry()),
             DiffItem::Update { .. } | DiffItem::Remove(..) => None,
         });
         added.collect()
@@ -334,11 +367,11 @@ impl MempoolView<'_> {
     /// Every unconfirmed transaction held (listed by a trusted validator, admitted by a peer
     /// quorum, or ours), in txid order
     pub fn entries(&self) -> impl Iterator<Item = MempoolEntry> + '_ {
-        self.0.mempool.iter().map(|(txid, sighting)| sighting.entry(*txid))
+        self.0.mempool.values().map(Sighting::entry)
     }
 
     pub fn get(&self, txid: &TxId) -> Option<MempoolEntry> {
-        self.0.mempool.get(txid).map(|sighting| sighting.entry(*txid))
+        self.0.mempool.get(txid).map(Sighting::entry)
     }
 
     /// `GetMempoolTx`'s filter (`service.proto:293-305`): all but the entries a suffix identifies
@@ -350,14 +383,14 @@ impl MempoolView<'_> {
         let mut excluded: Vec<TxId> = Vec::new();
 
         for suffix in suffixes {
-            let mut matched =
-                servable.iter().filter(|entry| entry.txid.as_ref().ends_with(suffix.as_ref()));
+            let txids = servable.iter().map(MempoolEntry::txid);
+            let mut matched = txids.filter(|txid| txid.as_ref().ends_with(suffix.as_ref()));
             if let (Some(only), None) = (matched.next(), matched.next()) {
-                excluded.push(only.txid);
+                excluded.push(only);
             }
         }
 
-        servable.into_iter().filter(|entry| !excluded.contains(&entry.txid)).collect()
+        servable.into_iter().filter(|entry| !excluded.contains(&entry.txid())).collect()
     }
 }
 
@@ -367,11 +400,12 @@ mod tests {
 
     #[test]
     fn a_sightings_render_is_shared_by_every_snapshot_until_its_first_listed_fee() {
-        let txid = TxId::from_bytes([1; 32]);
-        let mut sighting = Sighting::relayed(Bytes::from_static(b"tx"));
+        let (_, raw) = zingod_source::testing::raw_transaction(1, 0);
+        let transaction = Unmined::decode(Bytes::from(raw)).expect("decodes");
+        let mut sighting = Sighting::relayed(transaction);
         let published = sighting.clone();
         let render = |sighting: &Sighting, text: &'static str| {
-            sighting.entry(txid).projection.get_or_render(|| Ok::<_, ()>(Bytes::from(text)))
+            sighting.entry().projection.get_or_render(|| Bytes::from(text))
         };
 
         let first = render(&sighting, "first");
@@ -379,8 +413,8 @@ mod tests {
         sighting.listed_fee(Zatoshis::ZERO);
         let priced = render(&sighting, "priced");
 
-        assert_eq!(first, Ok(Bytes::from("first")), "unpriced: rendered once");
-        assert_eq!(shared, Ok(Bytes::from("first")), "a published clone: the first render");
-        assert_eq!(priced, Ok(Bytes::from("priced")), "a first listed fee: rendered afresh");
+        assert_eq!(first, Bytes::from("first"), "unpriced: rendered once");
+        assert_eq!(shared, Bytes::from("first"), "a published clone: the first render");
+        assert_eq!(priced, Bytes::from("priced"), "a first listed fee: rendered afresh");
     }
 }

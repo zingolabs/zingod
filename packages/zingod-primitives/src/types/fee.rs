@@ -99,6 +99,8 @@ mod tests {
             let signed = |n: i64| ZatBalance::from_i64(n).expect("in supply");
             Transaction {
                 txid: TxId::from_bytes([1; 32]),
+                expiry_height: None,
+                branch: None,
                 transparent: TransparentData {
                     coinbase,
                     inputs: Vec::new(),

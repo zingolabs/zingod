@@ -1,3 +1,4 @@
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 use zcash_protocol::{ShieldedPool, TxId};
 use zcash_transparent::address::Script;
@@ -8,11 +9,13 @@ use super::{CompactCiphertext, EphemeralKey, NoteCommitment, Nullifier};
 /// - `txid`: pre-v5 = SHA-256d of the bytes, v5+ = ZIP-244 id
 /// - No position (slot = [`Block::transactions`](super::Block::transactions) order, mempool: none)
 /// - `ironwood` = Orchard-shaped, own field (own tree, value balance, compact-block filter)
-/// - `zip233_delta` = v7 `mValuePoolDeltas[6]` (ZIP 233: ≤ 0 = removed from circulation, 0
-///   before v7), same sign as a pool's value balance
-#[derive(Debug, Clone)]
+/// - `expiry_height` `None` = never expires, `branch` `None` = pre-v5 (no branch id embedded)
+/// - `zip233_delta` = v7 `mValuePoolDeltas[6]` (ZIP 233, ≤ 0 = removed from circulation, 0 pre-v7)
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transaction {
     pub txid: TxId,
+    pub expiry_height: Option<BlockHeight>,
+    pub branch: Option<BranchId>,
     pub transparent: TransparentData,
     pub sprout: SproutData,
     pub sapling: SaplingData,
@@ -92,7 +95,7 @@ impl Transaction {
 ///   those may spend a post-quantum output)
 /// - `outputs`: position = outpoint index (ZIP 273: one index space, v7's post-quantum outputs
 ///   after its legacy ones)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransparentData {
     pub coinbase: bool,
     pub inputs: Vec<OutPoint>,
@@ -134,13 +137,13 @@ pub struct PqLock {
 ///
 /// - `value_balance` = Σ `vpub_new` − Σ `vpub_old`, v2–v4 (+ = into the transparent value pool,
 ///   protocol.pdf §4.12)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SproutData {
     pub value_balance: ZatBalance,
 }
 
 /// `value_balance` = `valueBalanceSapling` (+ = into the transparent value pool, spec §4.13)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SaplingData {
     pub spends: Vec<SaplingSpend>,
     pub outputs: Vec<SaplingOutput>,
@@ -163,7 +166,7 @@ pub struct SaplingOutput {
 /// - Action = spend + output
 /// - `value_balance` = `valueBalanceOrchard` / `valueBalanceIronwood` (+ = into the transparent
 ///   value pool, protocol.pdf §4.14, ZIP-229)
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrchardData {
     pub actions: Vec<OrchardAction>,
     pub value_balance: ZatBalance,

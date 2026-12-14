@@ -72,7 +72,7 @@ The legacy client gets a block as hex inside JSON: the body buffer is sized once
 
 ## Decoding consensus bytes
 
-`decode_block`, `decode_transaction` and `decode_prepared` read each transaction through
+`decode_block` and `decode_transaction` read each transaction through
 librustzcash's byte tier (`CompressedTransaction`): structure and txid, no curve point
 decompressed. That tier checks no value range, so every amount is range-checked here. Each
 rejection is its own `DecodeError` variant.
@@ -84,13 +84,17 @@ rejection is its own `DecodeError` variant.
   `Transaction::zip233_delta` from the ZIP 233 delta. The coinbase is the transaction with a
   coinbase bundle, and the block's height is that bundle's.
 - A block decodes only with a coinbase at position 0 and nowhere else. A v4 transaction with
-  no Sapling spends or outputs decodes only with a zero Sapling value balance.
+  no Sapling spends or outputs decodes only with a zero Sapling value balance. No
+  transaction decodes with an expiry height above ZIP 203's 499,999,999.
+- `Transaction::expiry_height` and `Transaction::branch` carry what the next-block check
+  reads: `None` for a transaction that never expires, and for one before v5, which embeds
+  no branch id.
 - Not checked here: curve points and canonical field encodings (a validator's, or for a
   peer's bytes zebra's codec in `zingod-peers`), proofs and signatures.
 - ZIP 273: post-quantum inputs are `TransparentData::pq_inputs`; post-quantum outputs follow
   the legacy ones in `outputs`, so a position there is the outpoint index.
-- `decode_prepared` is what submission and peer admission read: a transaction refused above
-  is refused there too, before anything is relayed.
+- Submission and peer admission read `decode_transaction` too: a transaction refused above
+  is refused there, before anything is relayed.
 
 ## Error model
 

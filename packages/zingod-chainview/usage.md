@@ -55,9 +55,13 @@ ChainViewSubscriber    readers pin one `ChainViewSnapshot` per request
 ```
 
 A listing is diffed against that validator's bits in the held sightings, under the merge lock;
-only a change touches a sighting. Raw bytes are fetched once per txid, the lister preferred. Each
-`MempoolEntry` carries a `Projection` (the serving layer's encoding), rendered once
-(`get_or_render`); a fee arriving for an unpriced entry starts a fresh one.
+only a change touches a sighting. Raw bytes are fetched once per txid, the lister preferred, and
+decoded once into an `Unmined` (the bytes with their `Transaction`): every held transaction is
+decodable, whether a validator listed it, a peer quorum admitted it or we relayed it. A listed
+transaction whose fetched bytes do not decode, or are another transaction's, is logged and not
+held. Each `MempoolEntry` carries its `Unmined` and a `Projection` (the serving layer's
+encoding), rendered once (`get_or_render`); a fee arriving for an unpriced entry starts a fresh
+one.
 
 ## `HeaderSync`
 

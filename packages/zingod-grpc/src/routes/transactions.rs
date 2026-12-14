@@ -224,7 +224,7 @@ mod tests {
         let (routes, balancing, _never_merged) = routes_over(&node, MAINNET, &[]);
         let cancel = tokio_util::sync::CancellationToken::new();
         tokio::spawn(balancing.run(cancel.child_token()));
-        let ours = [(txid, bytes::Bytes::from(raw.clone()))];
+        let ours = [bytes::Bytes::from(raw.clone())];
         let held = fixed_snapshots(&chain, tip, Vec::new(), TrustedValidatorSet::at([0]), &ours);
         let held = held.load();
         let one = std::num::NonZeroUsize::MIN;

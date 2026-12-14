@@ -73,8 +73,8 @@ impl Feed {
         wake: watch::Receiver<()>,
     ) -> Self {
         let opening: Vec<MempoolEntry> =
-            mempool.into_iter().filter(|entry| !mined.contains(&entry.txid)).collect();
-        let sent = opening.iter().map(|entry| entry.txid).collect();
+            mempool.into_iter().filter(|entry| !mined.contains(&entry.txid())).collect();
+        let sent = opening.iter().map(MempoolEntry::txid).collect();
         let log = RwLock::new(Log { sent, ..Log::default() });
         let epoch = Epoch { opening, opening_rendered: OnceLock::new(), mined, log };
         Self { epoch: Arc::new(epoch), wake }
@@ -83,7 +83,8 @@ impl Feed {
     /// Appended unless sealed, mined under the key, or already carried
     pub(crate) fn append(&self, entry: MempoolEntry) {
         let mut log = self.epoch.log.write().expect("feed log lock poisoned");
-        if log.sealed || self.epoch.mined.contains(&entry.txid) || !log.sent.insert(entry.txid) {
+        let txid = entry.txid();
+        if log.sealed || self.epoch.mined.contains(&txid) || !log.sent.insert(txid) {
             return;
         }
         log.entries.push(Arc::new(Logged { entry, rendered: OnceLock::new() }));

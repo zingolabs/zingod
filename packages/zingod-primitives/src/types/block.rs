@@ -121,6 +121,8 @@ mod tests {
     fn tx(txid: u8) -> Transaction {
         Transaction {
             txid: TxId::from_bytes([txid; 32]),
+            expiry_height: None,
+            branch: None,
             transparent: TransparentData::default(),
             sprout: Default::default(),
             sapling: SaplingData::default(),
@@ -198,6 +200,8 @@ mod tests {
         script.0 .0.extend_from_slice(&[0x76; 25]);
         let tx = Transaction {
             txid: TxId::from_bytes([9; 32]),
+            expiry_height: None,
+            branch: None,
             transparent: TransparentData {
                 coinbase: false,
                 inputs: vec![OutPoint::new([8; 32], 0); 2],

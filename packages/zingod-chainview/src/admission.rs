@@ -10,8 +10,7 @@ use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::value::Zatoshis;
 use zcash_protocol::TxId;
 use zcash_transparent::bundle::OutPoint;
-use zingod_primitives::types::{Fee, FeeError};
-use zingod_source::{decode_prepared, Prepared};
+use zingod_primitives::types::{Fee, FeeError, Transaction};
 
 /// What a transaction must be valid in: the block above the verified best
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,29 +50,27 @@ impl Refused {
 }
 
 /// Expiry (ZIP 203: invalid in any block above it) + the branch v5+ signs for
-pub(crate) fn valid_in(prepared: &Prepared, next: NextBlock) -> Result<(), Refused> {
-    if let Some(expiry) = prepared.expiry_height.filter(|&expiry| next.height > expiry) {
+pub(crate) fn valid_in(tx: &Transaction, next: NextBlock) -> Result<(), Refused> {
+    if let Some(expiry) = tx.expiry_height.filter(|&expiry| next.height > expiry) {
         let (expiry, next) = (u32::from(expiry), u32::from(next.height));
         return Err(Refused::Expired { expiry, next });
     }
-    match prepared.branch.filter(|&built| built != next.branch) {
+    match tx.branch.filter(|&built| built != next.branch) {
         Some(built) => Err(Refused::Branch { built, next: next.branch }),
         None => Ok(()),
     }
 }
 
-/// Every check a peer quorum's transaction must pass here → its fee
+/// Every check a peer quorum's decoded transaction must pass here → its fee
 ///
 /// - `prevouts` = each input's value, in order, unspent (served UTXO set, else a held
 ///   transaction's output): one batch per transaction (one served set prices it)
 pub(crate) fn admissible(
-    raw: &[u8],
+    tx: &Transaction,
     next: NextBlock,
     prevouts: impl FnOnce(&[OutPoint]) -> Vec<Option<Zatoshis>>,
 ) -> Result<Zatoshis, Refused> {
-    let (prepared, tx) =
-        decode_prepared(raw).map_err(|cause| Refused::Malformed(cause.to_string()))?;
-    valid_in(&prepared, next)?;
+    valid_in(tx, next)?;
     let inputs: Vec<OutPoint> = tx.transparent.spent().cloned().collect();
     let values = prevouts(&inputs);
     let mut spent = Zatoshis::ZERO;
@@ -95,6 +92,7 @@ mod tests {
 
     use zcash_protocol::consensus::NetworkType;
     use zingod_primitives::protocol::compiled_schedule;
+    use zingod_source::decode_transaction;
     use zingod_source::testing::{h, p2pkh, raw_transaction, raw_transparent, raw_v5};
 
     use super::*;
@@ -127,9 +125,7 @@ mod tests {
         let (_, nu6_3) = raw_v5(BranchId::Nu6_3, 3, 0);
         let (_, nu6_2) = raw_v5(BranchId::Nu6_2, 4, 0);
         type Admitted = Result<Zatoshis, Refused>;
-        let malformed =
-            Refused::Malformed("malformed consensus bytes: failed to fill whole buffer".into());
-        let rows: [(&str, &[u8], Admitted, bool); 9] = [
+        let rows: [(&str, &[u8], Admitted, bool); 8] = [
             ("pays 9,000 of 10,000", &pays, Ok(zats(1_000)), false),
             ("pays 11,000 of 10,000", &overpays, Err(Refused::Fee(FeeError::Negative)), false),
             (
@@ -153,10 +149,10 @@ mod tests {
                 Err(Refused::Branch { built: BranchId::Nu6_2, next: next.branch }),
                 false,
             ),
-            ("one byte short", &pays[..pays.len() - 1], Err(malformed), false),
         ];
         for (row, raw, expected, retried) in rows {
-            let got = admissible(raw, next, utxos);
+            let tx = decode_transaction(raw).expect("decodes");
+            let got = admissible(&tx, next, utxos);
             assert_eq!(got, expected, "{row}");
             assert_eq!(got.err().is_some_and(|refused| refused.retried()), retried, "{row}");
         }

@@ -106,38 +106,8 @@ pub(crate) fn decode_block_with_spans(
     Ok((Block::new(header, transactions), spans))
 }
 
-/// What submission checks before any push, from the bytes alone (a peer answers a push with
-/// nothing, not even the txid)
-///
-/// - `expiry_height` `None` = never expires (0 on the wire, or pre-Overwinter)
-/// - `branch` = v5+'s embedded consensus branch id (earlier versions carry none)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Prepared {
-    pub txid: TxId,
-    pub expiry_height: Option<BlockHeight>,
-    pub branch: Option<BranchId>,
-}
-
-/// [`Prepared`] + [`decode_transaction`] off one parse (submission + peer admission: both
-/// refuse what no index would take)
-pub fn decode_prepared(raw: &[u8]) -> Result<(Prepared, Transaction), DecodeError> {
-    let tx = read_whole(raw)?;
-    Ok((prepared(&tx)?, transaction(&tx)?))
-}
-
-fn prepared(tx: &CompressedTransaction) -> Result<Prepared, DecodeError> {
-    let expiry = u32::from(tx.expiry_height());
-    if expiry > MAX_EXPIRY_HEIGHT {
-        return Err(DecodeError::ExpiryHeight(expiry));
-    }
-    Ok(Prepared {
-        txid: tx.txid(),
-        expiry_height: (expiry != 0).then(|| BlockHeight::from(expiry)),
-        branch: tx.consensus_branch_id(),
-    })
-}
-
-/// One standalone transaction's bytes (mempool: no block, so no position) → [`Transaction`]
+/// One standalone transaction's bytes (mempool, submission: no block, so no position) →
+/// [`Transaction`]
 pub fn decode_transaction(raw: &[u8]) -> Result<Transaction, DecodeError> {
     transaction(&read_whole(raw)?)
 }
@@ -254,10 +224,19 @@ fn bip34_height(script: &[u8]) -> Option<u32> {
 
 fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
     let txid = tx.txid();
+    let expiry = u32::from(tx.expiry_height());
+    if expiry > MAX_EXPIRY_HEIGHT {
+        return Err(DecodeError::ExpiryHeight(expiry));
+    }
+    // 0 on the wire (pre-Overwinter: no field) = never expires
+    let expiry_height = (expiry != 0).then(|| BlockHeight::from(expiry));
+    let branch = tx.consensus_branch_id();
     let (no_sprout, no_actions) = (SproutData::default, OrchardData::default);
     match tx.body() {
         TransactionBodyBytes::Legacy(body) => Ok(Transaction {
             txid,
+            expiry_height,
+            branch,
             transparent: transparent(body.transparent())?,
             sprout: body.sprout().map_or_else(|| Ok(no_sprout()), sprout)?,
             sapling: match body.sapling() {
@@ -282,6 +261,8 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
         }),
         TransactionBodyBytes::V5(body) => Ok(Transaction {
             txid,
+            expiry_height,
+            branch,
             transparent: transparent(body.transparent())?,
             sprout: no_sprout(),
             sapling: body.sapling().map_or_else(|| Ok(SaplingData::default()), sapling_bundle)?,
@@ -291,6 +272,8 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
         }),
         TransactionBodyBytes::V6(body) => Ok(Transaction {
             txid,
+            expiry_height,
+            branch,
             transparent: transparent(body.transparent())?,
             sprout: no_sprout(),
             sapling: body.sapling().map_or_else(|| Ok(SaplingData::default()), sapling_bundle)?,
@@ -300,7 +283,7 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
         }),
         TransactionBodyBytes::V7(body) => {
             tx.check_v7_encoded_rules()?;
-            v7(txid, body)
+            v7(txid, expiry_height, branch, body)
         }
     }
 }
@@ -310,7 +293,12 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
 /// - `body` = passed `check_v7_encoded_rules` (registry, a delta has its bundle, deltas sum to 0,
 ///   coinbase spends nothing, …: every ZIP 248 rule that needs no curve point)
 /// - transparent, coinbase and fee deltas unread (fee = spent − outputs + the other deltas)
-fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeError> {
+fn v7(
+    txid: TxId,
+    expiry_height: Option<BlockHeight>,
+    branch: Option<BranchId>,
+    body: &V7TransactionBodyBytes,
+) -> Result<Transaction, DecodeError> {
     let delta = |bundle: BundleType| balance(body.zec_value_pool_delta(bundle).unwrap_or(0));
     let coinbase = body.coinbase().is_some();
     let transparent = match body.transparent() {
@@ -337,6 +325,8 @@ fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeEr
     }
     Ok(Transaction {
         txid,
+        expiry_height,
+        branch,
         transparent,
         sprout: SproutData::default(),
         sapling: sapling(spends, shielded_outputs, delta(BundleType::SAPLING)?),
@@ -980,6 +970,8 @@ mod tests {
         let expected = [
             Transaction {
                 txid: txid(&coinbase),
+                expiry_height: Some(BlockHeight::from(7)),
+                branch: Some(BranchId::Nu8),
                 transparent: TransparentData {
                     coinbase: true,
                     inputs: vec![],
@@ -994,6 +986,8 @@ mod tests {
             },
             Transaction {
                 txid: txid(&payment),
+                expiry_height: Some(BlockHeight::from(20)),
+                branch: Some(BranchId::Nu8),
                 transparent: TransparentData {
                     coinbase: false,
                     inputs: vec![spent.clone()],
@@ -1061,22 +1055,17 @@ mod tests {
                 matches!(&decoded, Err(DecodeError::V7Rule(refused)) if is_the_rule(refused)),
                 "{case}: {decoded:?}"
             );
-            let submitted = decode_prepared(&raw).map(|(prepared, _)| prepared.txid);
-            assert!(
-                matches!(&submitted, Err(DecodeError::V7Rule(refused)) if is_the_rule(refused)),
-                "{case}: refused on submission alike: {submitted:?}"
-            );
         }
     }
 
-    /// ZIP 203: expiry ≤ 499 999 999 prepares, one above is refused naming it
+    /// ZIP 203: expiry ≤ 499 999 999 decodes, one above is refused naming it
     #[test]
-    fn expiry_at_the_zip_203_ceiling_prepares_and_one_above_is_refused() {
+    fn expiry_at_the_zip_203_ceiling_decodes_and_one_above_is_refused() {
         let (_, at_ceiling) = raw_transaction(0, MAX_EXPIRY_HEIGHT);
         let (_, above) = raw_transaction(0, MAX_EXPIRY_HEIGHT + 1);
 
-        let at_ceiling = decode_prepared(&at_ceiling).map(|(prepared, _)| prepared.expiry_height);
-        let above = decode_prepared(&above).map(|(prepared, _)| prepared.expiry_height);
+        let at_ceiling = decode_transaction(&at_ceiling).map(|tx| tx.expiry_height);
+        let above = decode_transaction(&above).map(|tx| tx.expiry_height);
 
         let ceiling = BlockHeight::from(MAX_EXPIRY_HEIGHT);
         assert!(matches!(at_ceiling, Ok(Some(e)) if e == ceiling), "at ceiling: {at_ceiling:?}");
@@ -1144,10 +1133,28 @@ mod tests {
         ///
         /// - v7: `arb_tx` keeps no consensus rule, so decode's verdict = librustzcash's typed
         ///   rules on the same bytes, and the fields compared = the projection `v7` alone
+        /// - refused: expiry past ZIP 203's ceiling, trailing or truncated bytes
         #[test]
         fn transactions_decode_to_their_source(tx in arb_any_served_format()) {
             let (tx, raw) = (&tx.0, written(&tx.0));
             let compressed = read_whole(&raw).expect("librustzcash's byte tier reads its own bytes");
+
+            let padded = decode_transaction(&[&raw[..], &[0]].concat()).map(|tx| tx.txid);
+            let padded_named = matches!(padded, Err(DecodeError::Trailing(1)));
+            prop_assert!(padded_named, "padded by 1 byte: {:?}", padded);
+            let truncated = decode_transaction(&raw[..raw.len() - 1]).map(|tx| tx.txid);
+            let truncated_named = matches!(truncated, Err(DecodeError::Malformed(_)));
+            prop_assert!(truncated_named, "last byte cut: {:?}", truncated);
+            let expiry = u32::from(tx.expiry_height());
+            if expiry > MAX_EXPIRY_HEIGHT {
+                let refused = decode_transaction(&raw).map(|tx| tx.txid);
+                let named = matches!(refused, Err(DecodeError::ExpiryHeight(e)) if e == expiry);
+                prop_assert!(named, "expiry {} past the ceiling: {:?}", expiry, refused);
+                return Ok(());
+            }
+            let stated = (expiry != 0).then(|| BlockHeight::from(expiry));
+            let embeds = !matches!(tx.version(), TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4);
+            let embedded = embeds.then(|| tx.consensus_branch_id());
 
             let decoded = match compressed.body() {
                 TransactionBodyBytes::V7(body) => {
@@ -1162,12 +1169,15 @@ mod tests {
                         verdict,
                         typed
                     );
-                    v7(compressed.txid(), body).expect("a v7 body projects")
+                    let branch = compressed.consensus_branch_id();
+                    v7(compressed.txid(), stated, branch, body).expect("a v7 body projects")
                 }
                 _ => decode_transaction(&raw).expect("decodes"),
             };
 
             prop_assert_eq!(decoded.txid, tx.txid(), "txid: bytes vs the source's typed digest");
+            prop_assert_eq!(decoded.expiry_height, stated, "expiry (0 = none)");
+            prop_assert_eq!(decoded.branch, embedded, "branch id, embedded from v5 on");
             let transparent = tx.transparent_bundle();
             let spent: Vec<OutPoint> = decoded.transparent.inputs.clone();
             let source_spent: Vec<OutPoint> =
@@ -1228,43 +1238,6 @@ mod tests {
                 source_actions(tx.ironwood_bundle()),
                 "ironwood (nullifier, cmx) per action, value balance"
             );
-        }
-
-        /// - submission facts = the source's own: txid, expiry (`0` = none), branch id only where
-        ///   the format embeds one
-        /// - refused: expiry past ZIP 203's ceiling, trailing or truncated bytes
-        #[test]
-        fn a_prepared_transaction_carries_its_own_txid_expiry_and_branch(
-            tx in arb_any_served_format()
-        ) {
-            let (tx, raw) = (&tx.0, written(&tx.0));
-            let expiry = u32::from(tx.expiry_height());
-
-            // `prepared` itself: `arb_tx`'s v7 draws break ZIP 248 rules `decode_prepared` refuses
-            let prepare = |raw: &[u8]| read_whole(raw).and_then(|tx| prepared(&tx));
-            let prepared = prepare(&raw);
-
-            if expiry > MAX_EXPIRY_HEIGHT {
-                let refused = prepared.map(|p| p.txid);
-                let named = matches!(refused, Err(DecodeError::ExpiryHeight(e)) if e == expiry);
-                prop_assert!(named, "expiry {} past the ceiling: {:?}", expiry, refused);
-                return Ok(());
-            }
-            let prepared = prepared.expect("expiry within ZIP 203: prepares");
-            let reference = Librustzcash::read(&raw[..], tx.consensus_branch_id())
-                .expect("librustzcash reads its own bytes");
-            prop_assert_eq!(prepared.txid, reference.txid(), "txid");
-            let stated = (expiry != 0).then_some(expiry);
-            prop_assert_eq!(prepared.expiry_height.map(u32::from), stated, "expiry (0 = none)");
-            let embeds = !matches!(tx.version(), TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4);
-            let branch = embeds.then(|| tx.consensus_branch_id());
-            prop_assert_eq!(prepared.branch, branch, "branch id, embedded from v5 on");
-            let padded = prepare(&[&raw[..], &[0]].concat()).map(|p| p.txid);
-            let padded_named = matches!(padded, Err(DecodeError::Trailing(1)));
-            prop_assert!(padded_named, "padded by 1 byte: {:?}", padded);
-            let truncated = prepare(&raw[..raw.len() - 1]).map(|p| p.txid);
-            let truncated_named = matches!(truncated, Err(DecodeError::Malformed(_)));
-            prop_assert!(truncated_named, "last byte cut: {:?}", truncated);
         }
     }
 

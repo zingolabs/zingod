@@ -9,7 +9,6 @@ use http_body_util::Full;
 use tokio::sync::watch;
 use tonic::{body::Body, Status};
 use zcash_protocol::consensus::NetworkType;
-use zcash_protocol::TxId;
 use zingod_chainview::{ChainView, ChainViewSnapshot, ObservationMerge, TrustedValidatorSet};
 use zingod_grpc_snapshot::{GrpcSnapshots, Publisher};
 use zingod_header_chain::HeaderChainSnapshot;
@@ -70,7 +69,7 @@ pub(super) fn fixed_snapshots(
     tip: BlockRef,
     views: Vec<(IndexKind, DiskView)>,
     held_by: TrustedValidatorSet,
-    mempool: &[(TxId, Bytes)],
+    mempool: &[Bytes],
 ) -> GrpcSnapshots<DiskView> {
     let verified = Some(Arc::new(HeaderChainSnapshot::of(chain, tip)));
     let view = ChainViewSnapshot::fixed(verified, held_by, &[VALIDATOR], mempool);
