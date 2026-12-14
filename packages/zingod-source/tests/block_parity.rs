@@ -15,13 +15,13 @@ use tonic::{Request, Response, Status};
 
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::BlockHash;
-use zingod_primitives::types::{Block, Transaction};
+use zingod_primitives::types::{Block, Transaction, TransparentLock, TransparentOutput};
 use zingod_proto::proto::zebra_indexer::indexer_server::{Indexer, IndexerServer};
 use zingod_proto::proto::zebra_indexer::{
     BlockAndHash, BlockHashAndHeight, BlockRangeRequest, BlockRequest, Empty, MempoolChangeMessage,
     NonFinalizedStateChangeRequest,
 };
-use zingod_source::testing::fixtures::{block, HEIGHTS};
+use zingod_source::testing::fixtures::{block, HEIGHTS, V7_TESTNET};
 use zingod_source::{
     Auth, ChainDataSource, Endpoint, FailureMode, GetAtHeightError, LinkLimits, QueryError,
     Timeouts, ZcashLegacyRpcClient, ZebraIndexerGrpcClient,
@@ -40,11 +40,18 @@ struct Facts {
     sapling_spends: usize,
     sapling_outputs: usize,
     orchard_actions: usize,
+    ironwood_actions: usize,
+    pq_inputs: usize,
+    pq_outputs: usize,
 }
 
 fn facts(block: &Block) -> Facts {
     let (header, txs) = (block.header(), block.transactions());
     let sum = |count: fn(&Transaction) -> usize| txs.iter().map(count).sum();
+    let locked = |tx: &Transaction, pq: bool| {
+        let is_pq = |output: &&TransparentOutput| matches!(output.lock, TransparentLock::Pq(_));
+        tx.transparent.outputs.iter().filter(|output| is_pq(output) == pq).count()
+    };
     Facts {
         height: u32::from(header.height),
         hash: header.hash.to_string(),
@@ -52,18 +59,22 @@ fn facts(block: &Block) -> Facts {
         time: header.time,
         tx_count: txs.len(),
         transparent_inputs: sum(|tx| tx.transparent.inputs.len()),
-        transparent_outputs: sum(|tx| tx.transparent.outputs.len()),
+        transparent_outputs: txs.iter().map(|tx| locked(tx, false)).sum(),
         sapling_spends: sum(|tx| tx.sapling.spends.len()),
         sapling_outputs: sum(|tx| tx.sapling.outputs.len()),
         orchard_actions: sum(|tx| tx.orchard.actions.len()),
+        ironwood_actions: sum(|tx| tx.ironwood.actions.len()),
+        pq_inputs: sum(|tx| tx.transparent.pq_inputs.len()),
+        pq_outputs: txs.iter().map(|tx| locked(tx, true)).sum(),
     }
 }
 
 /// Block explorer's facts for each `fixtures::HEIGHTS` block
-fn explorer() -> [Facts; 5] {
-    // counts: [txs, transparent in, transparent out, sapling spends, sapling outputs, orchard actions]
-    let facts = |height, hash: &str, prev_hash: &str, time, counts: [usize; 6]| {
-        let [tx_count, transparent_inputs, transparent_outputs, sapling_spends, sapling_outputs, orchard_actions] =
+fn explorer() -> [Facts; 6] {
+    // counts: [txs, transparent in, transparent out, sapling spends, sapling outputs, orchard
+    // actions, ironwood actions, post-quantum in, post-quantum out]
+    let facts = |height, hash: &str, prev_hash: &str, time, counts: [usize; 9]| {
+        let [tx_count, transparent_inputs, transparent_outputs, sapling_spends, sapling_outputs, orchard_actions, ironwood_actions, pq_inputs, pq_outputs] =
             counts;
         Facts {
             height,
@@ -76,6 +87,9 @@ fn explorer() -> [Facts; 5] {
             sapling_spends,
             sapling_outputs,
             orchard_actions,
+            ironwood_actions,
+            pq_inputs,
+            pq_outputs,
         }
     };
     [
@@ -84,35 +98,42 @@ fn explorer() -> [Facts; 5] {
             "00000000025a57200d898ac7f21e26bf29028bbe96ec46e05b2c17cc9db9e4f3",
             "00000000025c3b19eb08bbc0d74c0c5e798fcd58b38ecdcdda6b83e5c5945295",
             1_540_779_337,
-            [1, 0, 2, 0, 0, 0],
+            [1, 0, 2, 0, 0, 0, 0, 0, 0],
         ),
         facts(
             1_000_000,
             "000000000062eff9ae053020017bfef24e521a2704c5ec9ead2a4608ac70fc7a",
             "0000000001512dea98f49c5890d45f03b755bfea6adb4b284aa3eb3aa46af377",
             1_602_206_541,
-            [6, 6, 11, 0, 0, 0],
+            [6, 6, 11, 0, 0, 0, 0, 0, 0],
         ),
         facts(
             1_687_104,
             "0000000000d723156d9b65ffcf4984da7a19675ed7e2f06d9e5d5188af087bf8",
             "000000000162bdf56998ca7703adad22cdce21252f6354c077e82ccf434e761f",
             1_654_019_405,
-            [1, 0, 4, 0, 0, 0],
+            [1, 0, 4, 0, 0, 0, 0, 0, 0],
         ),
         facts(
             2_000_000,
             "00000000010accaf2f87934765dc2e0bf4823a2b1ae2c1395b334acfce52ad68",
             "0000000000648d155ec973abb1bc0aa876cdc19b5ede56f32a3546a7eca4425d",
             1_677_602_242,
-            [44, 53, 35, 5, 12, 44],
+            [44, 53, 35, 5, 12, 44, 0, 0, 0],
         ),
         facts(
             2_500_000,
             "00000000000a18c24ade5fe0a0a6dd2639fea4552098cb1181f016110d3b3ef6",
             "00000000011f1ded32bb36f0ec2a6a6e2912808380078b88430bfc5c00b8dd10",
             1_715_296_781,
-            [2, 0, 4, 0, 0, 2],
+            [2, 0, 4, 0, 0, 2, 0, 0, 0],
+        ),
+        facts(
+            V7_TESTNET,
+            "0008e6eea2a9dba29b616f2f958622ee49daaba132decff4f05638fbc6e34b2f",
+            "0019972271996cdb488a25350604066542721801e62f05345f111c5ef48c45e9",
+            1_797_018_977,
+            [3, 0, 4, 0, 0, 0, 1, 2, 3],
         ),
     ]
 }
