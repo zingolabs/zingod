@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_protocol::TxId;
 use zingod_source::{
-    prepare_transaction, ChainDataSource, FailureMode, NonDomainError, Prepared, QueryError,
+    decode_prepared, ChainDataSource, FailureMode, NonDomainError, Prepared, QueryError,
     SendRawTransactionError,
 };
 use zingod_traffic::TrafficBalancer;
@@ -42,7 +42,7 @@ pub(crate) async fn validate<S: ChainDataSource>(
     schedule: &LocalNetwork,
     raw: Vec<u8>,
 ) -> Result<ValidatedTransaction, SubmitError> {
-    let prepared = prepare_transaction(&raw).map_err(|malformed| {
+    let (prepared, _) = decode_prepared(&raw).map_err(|malformed| {
         SubmitError::Rejected(SendRawTransactionError::Malformed(malformed.to_string()))
     })?;
     precheck(&core.current(), schedule, &prepared).map_err(SubmitError::Rejected)?;

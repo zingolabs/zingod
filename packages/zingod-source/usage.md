@@ -77,15 +77,20 @@ librustzcash's byte tier (`CompressedTransaction`): structure and txid, no curve
 decompressed. That tier checks no value range, so every amount is range-checked here. Each
 rejection is its own `DecodeError` variant.
 
-- v7 (ZIP 248): pools come from the effect bundles, each pool's value balance from its value
-  pool delta, `Transaction::zip233_delta` from the ZIP 233 delta. The coinbase is the
-  transaction with a coinbase bundle, and the block's height is that bundle's.
+- v7 (ZIP 248): a transaction decodes only if it passes librustzcash's
+  `TransactionBytes::check_v7_encoded_rules`, every transaction-local consensus rule that
+  needs no curve point (`DecodeError::V7Rule` carries the rule). Pools come from the effect
+  bundles, each pool's value balance from its value pool delta,
+  `Transaction::zip233_delta` from the ZIP 233 delta. The coinbase is the transaction with a
+  coinbase bundle, and the block's height is that bundle's.
+- A block decodes only with a coinbase at position 0 and nowhere else. A v4 transaction with
+  no Sapling spends or outputs decodes only with a zero Sapling value balance.
+- Not checked here: curve points and canonical field encodings (a validator's, or for a
+  peer's bytes zebra's codec in `zingod-peers`), proofs and signatures.
 - ZIP 273: post-quantum inputs are `TransparentData::pq_inputs`; post-quantum outputs follow
   the legacy ones in `outputs`, so a position there is the outpoint index.
-- Refused: `UnregisteredBundle` (a value pool delta outside ZIP 248's registry, which would
-  shift the fee), `CoinbaseInputs` (a coinbase spending an input of either kind).
-- `prepare_transaction` reads the txid, expiry and branch id only, so it accepts what the
-  others refuse above: submission still relays such a transaction.
+- `decode_prepared` is what submission and peer admission read: a transaction refused above
+  is refused there too, before anything is relayed.
 
 ## Error model
 

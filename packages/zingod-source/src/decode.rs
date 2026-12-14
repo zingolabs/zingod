@@ -3,20 +3,21 @@
 //! - librustzcash's byte tier (`CompressedTransaction`): txid for every version, curve points
 //!   left compressed (nothing here needs them decompressed)
 //! - wire boundary: malformed input → typed `DecodeError`, never a panic
-//! - byte tier checks structure only: every amount is range-checked here
+//! - byte tier checks structure only: every amount is range-checked here, every v7 transaction
+//!   passes `check_v7_encoded_rules` (ZIP 248's rules that need no curve point)
 
 use std::io;
 use std::ops::Range;
 
 use zcash_encoding::CompactSize;
 use zcash_primitives::transaction::bytes::{
-    BundleType, BundleVariant, LegacyTransparentBundleBytes, OrchardActionBytes,
-    OrchardBundleBytes, PqOutputBytes, SaplingBundleBytes, SaplingOutputBytes, SaplingSpendBytes,
-    SproutBundleBytes, TransactionBodyBytes, TransparentInputEffectingBytes,
-    TransparentOutPointBytes, TransparentOutputBytes, TransparentOutputValueBytes,
-    V7OrchardBundleBytes, V7TransactionBodyBytes,
+    BundleType, LegacyTransparentBundleBytes, OrchardActionBytes, OrchardBundleBytes,
+    PqOutputBytes, SaplingBundleBytes, SaplingOutputBytes, SaplingSpendBytes, SproutBundleBytes,
+    TransactionBodyBytes, TransparentInputEffectingBytes, TransparentOutPointBytes,
+    TransparentOutputBytes, TransparentOutputValueBytes, V7OrchardBundleBytes,
+    V7TransactionBodyBytes,
 };
-use zcash_primitives::transaction::CompressedTransaction;
+use zcash_primitives::transaction::{CompressedTransaction, V7ValidationError};
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::{ZatBalance, Zatoshis};
 use zcash_protocol::{BlockHash, TxId};
@@ -42,6 +43,8 @@ pub enum DecodeError {
     NoTransactions,
     #[error("transaction 0 is not a coinbase")]
     NoCoinbase,
+    #[error("transaction {0} is a second coinbase")]
+    SecondCoinbase(usize),
     #[error("coinbase carries no BIP 34 height")]
     NoCoinbaseHeight,
     #[error("negative header version {0}")]
@@ -58,12 +61,10 @@ pub enum DecodeError {
     OutputValue(i64),
     #[error("value balance {0} outside the money supply")]
     ValueBalance(i64),
-    #[error("v7 coinbase transaction spends {0} transparent inputs")]
-    CoinbaseInputs(usize),
-    #[error(
-        "v7 value pool delta for bundle ({bundle_type}, {variant}), outside ZIP 248's registry"
-    )]
-    UnregisteredBundle { bundle_type: u64, variant: u64 },
+    #[error("v4 Sapling value balance {0} with no spends or outputs")]
+    EmptySaplingBalance(i64),
+    #[error("v7 transaction-local consensus rule: {0}")]
+    V7Rule(#[from] V7ValidationError),
 }
 
 /// ZIP-203: `nExpiryHeight` ≤ this, or the transaction is invalid on its own
@@ -97,6 +98,9 @@ pub(crate) fn decode_block_with_spans(
     if !is_coinbase(coinbase) {
         return Err(DecodeError::NoCoinbase);
     }
+    if let Some(later) = transactions.iter().skip(1).position(is_coinbase) {
+        return Err(DecodeError::SecondCoinbase(later + 1));
+    }
     let header = block_header(&header, coinbase)?;
     let transactions = transactions.iter().map(transaction).collect::<Result<Vec<_>, _>>()?;
     Ok((Block::new(header, transactions), spans))
@@ -114,11 +118,8 @@ pub struct Prepared {
     pub branch: Option<BranchId>,
 }
 
-pub fn prepare_transaction(raw: &[u8]) -> Result<Prepared, DecodeError> {
-    prepared(&read_whole(raw)?)
-}
-
-/// [`prepare_transaction`] + [`decode_transaction`] off one parse
+/// [`Prepared`] + [`decode_transaction`] off one parse (submission + peer admission: both
+/// refuse what no index would take)
 pub fn decode_prepared(raw: &[u8]) -> Result<(Prepared, Transaction), DecodeError> {
     let tx = read_whole(raw)?;
     Ok((prepared(&tx)?, transaction(&tx)?))
@@ -260,8 +261,12 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
             transparent: transparent(body.transparent())?,
             sprout: body.sprout().map_or_else(|| Ok(no_sprout()), sprout)?,
             sapling: match body.sapling() {
+                None => SaplingData::default(),
                 // no spends or outputs: `valueBalanceSapling` MUST be 0 (protocol.pdf#txnconsensus)
-                Some(bundle) if !bundle.is_empty() => SaplingData {
+                Some(bundle) if bundle.is_empty() && bundle.value_balance() != 0 => {
+                    return Err(DecodeError::EmptySaplingBalance(bundle.value_balance()));
+                }
+                Some(bundle) => SaplingData {
                     spends: bundle.spends().iter().map(|s| sapling_spend(s.nullifier())).collect(),
                     outputs: bundle
                         .outputs()
@@ -270,7 +275,6 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
                         .collect(),
                     value_balance: balance(bundle.value_balance())?,
                 },
-                _ => SaplingData::default(),
             },
             orchard: no_actions(),
             ironwood: no_actions(),
@@ -294,31 +298,24 @@ fn transaction(tx: &CompressedTransaction) -> Result<Transaction, DecodeError> {
             ironwood: body.ironwood().map_or_else(|| Ok(no_actions()), orchard_bundle)?,
             zip233_delta: ZatBalance::zero(),
         }),
-        TransactionBodyBytes::V7(body) => v7(txid, body),
+        TransactionBodyBytes::V7(body) => {
+            tx.check_v7_encoded_rules()?;
+            v7(txid, body)
+        }
     }
 }
 
 /// ZIP 248: bundles keyed by type, each pool's value balance = its `mValuePoolDeltas` entry
 ///
-/// - a pool's delta counts with or without its effect bundle (the fee is what the deltas leave)
+/// - `body` = passed `check_v7_encoded_rules` (registry, a delta has its bundle, deltas sum to 0,
+///   coinbase spends nothing, …: every ZIP 248 rule that needs no curve point)
 /// - transparent, coinbase and fee deltas unread (fee = spent − outputs + the other deltas)
 fn v7(txid: TxId, body: &V7TransactionBodyBytes) -> Result<Transaction, DecodeError> {
-    for entry in body.value_pool_deltas() {
-        let (bundle_type, variant) = (entry.bundle_type(), entry.bundle_variant());
-        if !bundle_type.is_known() || variant != BundleVariant::DEFAULT {
-            let (bundle_type, variant) = (bundle_type.to_u64(), variant.to_u64());
-            return Err(DecodeError::UnregisteredBundle { bundle_type, variant });
-        }
-    }
     let delta = |bundle: BundleType| balance(body.zec_value_pool_delta(bundle).unwrap_or(0));
     let coinbase = body.coinbase().is_some();
     let transparent = match body.transparent() {
         None => TransparentData { coinbase, ..TransparentData::default() },
         Some(effects) => {
-            let spent = effects.inputs().len() + effects.pq_inputs().len();
-            if coinbase && spent > 0 {
-                return Err(DecodeError::CoinbaseInputs(spent));
-            }
             let prevout = |input: &TransparentInputEffectingBytes| outpoint(input.prevout());
             // ZIP 273: one outpoint index space, post-quantum output `j` = index `n + j`
             let mut outputs = transparent_outputs(effects.outputs())?;
@@ -475,7 +472,7 @@ mod tests {
     use zcash_transparent::bundle::pq;
 
     use super::*;
-    use crate::testing::fixtures::{self, HEIGHTS};
+    use crate::testing::fixtures::{self, HEIGHTS, V7_TESTNET};
     use crate::testing::raw_transaction;
 
     /// Mainnet 2,000,000 (every pool): each tx decoded alone = its decode inside the block
@@ -585,6 +582,145 @@ mod tests {
         }
     }
 
+    /// Testnet 4,732,458 (bytes the network mined) against zebra's `getblock … 2` of it
+    ///
+    /// - coinbase: Ironwood only, no transparent output; takes subsidy 26,017,186 + fees 40,800
+    /// - each spend: 1 post-quantum input (value = zebra's rendering of `1f5390b7…`'s output),
+    ///   post-quantum outputs at the outpoint indexes after its legacy ones, fee = −its fee delta
+    #[test]
+    fn a_mined_v7_block_decodes_to_zebras_rendering_of_it() {
+        use zcash_protocol::TxId;
+        use zingod_primitives::types::{Fee, FeeError, TransparentLock};
+
+        #[derive(Debug, PartialEq)]
+        struct Rendered {
+            txid: String,
+            coinbase: bool,
+            legacy_inputs: usize,
+            pq_inputs: Vec<String>,
+            outputs: Vec<(u64, String)>,
+            ironwood: (usize, i64),
+            fee: Result<Fee, FeeError>,
+        }
+        const P2PKH: &str = "script 76a9141fe10fc0bcefbbd3dcf471283b01f7cd7864f2d488ac";
+        const FUNDING: &str = "1f5390b764a25a508055949cb08a56cc2acf916940f8fe62b3cdb90b8139c8bc";
+        let bonsai = |commitment: &str| format!("pq format 0 scheme 1 {commitment}");
+        let paid = |zats| Fee::Paid(Zatoshis::from_u64(zats).expect("in supply"));
+        let expected = [
+            Rendered {
+                txid: "6b78e9d523ce1ba9e3042dd13e45d6dbfecb74a4dad47b75cfec19e963117913".into(),
+                coinbase: true,
+                legacy_inputs: 0,
+                pq_inputs: vec![],
+                outputs: vec![],
+                ironwood: (1, -26_057_986),
+                fee: Ok(Fee::Coinbase),
+            },
+            Rendered {
+                txid: "b30049bcb593e22da045936ecf0416771bab07443fb10efb8a31bf6523a3c73a".into(),
+                coinbase: false,
+                legacy_inputs: 0,
+                pq_inputs: vec![format!("{FUNDING}:37")],
+                outputs: vec![
+                    (46_561, P2PKH.into()),
+                    (
+                        76_248,
+                        bonsai("52d012bf63705e0be47cd994c89103f93f3b02b12c6cf45b33e276e701eeec00"),
+                    ),
+                    (
+                        54_172,
+                        bonsai("e3d33b0aa2397a0dbd66bfc4bf0d0ee6be5507f1501cc19b7840974ac2d6fb43"),
+                    ),
+                ],
+                ironwood: (0, 0),
+                fee: Ok(paid(20_400)),
+            },
+            Rendered {
+                txid: "096925c4bdfb764bcac6829fb3d45bc7edc5f505093f5fff3d5b12eb6ab4c1dc".into(),
+                coinbase: false,
+                legacy_inputs: 0,
+                pq_inputs: vec![format!("{FUNDING}:32")],
+                outputs: vec![
+                    (8_426, P2PKH.into()),
+                    (2_790, P2PKH.into()),
+                    (46_973, P2PKH.into()),
+                    (
+                        74_449,
+                        bonsai("995c5e3e987ea402d1c3f8b18e7e8b52a4b56299a73647f2ac200b4621d8851b"),
+                    ),
+                ],
+                ironwood: (0, 0),
+                fee: Ok(paid(20_400)),
+            },
+        ];
+        // zebra's `valueZat` of each transaction's spent outputs (`FUNDING`'s 37 and 32)
+        let spent = [0, 197_381, 153_038];
+
+        let block = decode_block(&fixtures::block(V7_TESTNET)).expect("block decodes");
+
+        let rendered = block.transactions().iter().zip(spent).map(|(tx, spent)| {
+            let lock = |lock: &TransparentLock| match lock {
+                TransparentLock::Script(script) => {
+                    format!("script {}", const_hex::encode(&script.0 .0))
+                }
+                TransparentLock::Pq(lock) => format!(
+                    "pq format {} scheme {} {}",
+                    lock.format.to_byte(),
+                    lock.scheme.to_byte(),
+                    const_hex::encode(lock.commitment.as_bytes())
+                ),
+            };
+            let outpoint =
+                |spent: &OutPoint| format!("{}:{}", TxId::from_bytes(*spent.hash()), spent.n());
+            Rendered {
+                txid: tx.txid.to_string(),
+                coinbase: tx.transparent.coinbase,
+                legacy_inputs: tx.transparent.inputs.len(),
+                pq_inputs: tx.transparent.pq_inputs.iter().map(outpoint).collect(),
+                outputs: (tx.transparent.outputs.iter())
+                    .map(|output| (u64::from(output.value), lock(&output.lock)))
+                    .collect(),
+                ironwood: (tx.ironwood.actions.len(), i64::from(tx.ironwood.value_balance)),
+                fee: tx.fee(Zatoshis::from_u64(spent).expect("in supply")),
+            }
+        });
+        let rendered: Vec<Rendered> = rendered.collect();
+        assert_eq!(rendered, expected, "testnet {V7_TESTNET}: zingod's decode vs zebra's");
+        let height = u32::from(block.header().height);
+        assert_eq!(height, V7_TESTNET, "height = the coinbase bundle's");
+    }
+
+    /// v4 tx with no Sapling spends or outputs: decodes iff its `valueBalanceSapling` = 0
+    /// (protocol.pdf#txnconsensus)
+    #[test]
+    fn a_v4_sapling_balance_with_no_spends_or_outputs_is_refused_unless_zero() {
+        use zcash_primitives::transaction::bytes::{
+            LegacyTransactionBodyBytes, TransactionBytes, V4SaplingBundleBytes,
+        };
+
+        for balance in [0, 1, -1] {
+            let sapling = V4SaplingBundleBytes::from_parts(balance, Vec::new(), Vec::new());
+            let transparent = LegacyTransparentBundleBytes::default();
+            let body =
+                LegacyTransactionBodyBytes::from_parts(transparent, Some(sapling), None, None)
+                    .expect("no binding signature beside an empty Sapling bundle");
+            let body = TransactionBodyBytes::Legacy(body);
+            let tx = TransactionBytes::from_parts(TxVersion::V4, None, 0, 0.into(), body);
+            let mut raw = Vec::new();
+            tx.expect("a legacy body under a v4 header").write(&mut raw).expect("a Vec write");
+
+            let decoded = decode_transaction(&raw).map(|tx| tx.sapling.value_balance);
+
+            match balance {
+                0 => assert!(matches!(decoded, Ok(zero) if zero == ZatBalance::zero())),
+                stated => assert!(
+                    matches!(decoded, Err(DecodeError::EmptySaplingBalance(b)) if b == stated),
+                    "balance {stated}: {decoded:?}"
+                ),
+            }
+        }
+    }
+
     /// v4 tx with two JoinSplits (3 000 → 10 000, then 500 → 0): decoded Sprout balance =
     /// Σ vpub_new − Σ vpub_old = 6 500 (no fixture block and no `arb_tx` carries JoinSplits)
     #[test]
@@ -631,33 +767,70 @@ mod tests {
     ///
     /// - coinbase = its coinbase bundle (no null prevout): block height = the bundle's 7
     /// - payment: each pool = its effect bundle + its value pool delta, fee = what the deltas
-    ///   leave (10 000 spent − 9 000 paid + 200 − 50 + 25 − 300 removed by ZIP 233 = 875)
+    ///   leave (10 000 spent − 9 000 paid + 200 + 50 − 75 − 300 removed by ZIP 233 = 875)
     /// - ZIP 273: its post-quantum input after its legacy one, its post-quantum output (3 000)
     ///   after its legacy one (6 000) = outpoint index 1
-    /// - refused naming the rule: a delta outside ZIP 248's registry, a value outside the money
-    ///   supply, a coinbase spending an input of either kind
+    /// - refused naming the rule: a second coinbase, a delta outside ZIP 248's registry or
+    ///   without its bundle, deltas not summing to 0, a value outside the money supply, a
+    ///   coinbase spending an input of either kind
     #[test]
     fn a_v7_block_decodes_by_its_bundles_and_value_pool_deltas() {
         use zcash_primitives::transaction::bytes::{
-            CoinbaseBundleBytes, PqOutputBytes, TransactionBytes, TransparentEffectsBytes,
-            TransparentInputEffectingBytes, TransparentOutputValueBytes, V7EffectBundleBytes,
-            V7SaplingBundleBytes, ValuePoolDeltaBytes,
+            BundleVariant, CoinbaseBundleBytes, OrchardSignatureBytes, PqOutputBytes,
+            SaplingSignatureBytes, SighashInfo, TransactionBytes, TransparentAuthBytes,
+            TransparentEffectsBytes, TransparentInputAuthBytes, TransparentInputEffectingBytes,
+            TransparentOutputValueBytes, TransparentScriptBytes, V7AuthBundleBytes,
+            V7EffectBundleBytes, V7OrchardAuthBytes, V7SaplingAuthBytes, V7SaplingBundleBytes,
+            ValuePoolDeltaBytes,
         };
+        use zcash_primitives::transaction::V7ConsensusError;
         use zingod_primitives::types::{BlockCommitments, EquihashSolution, Fee, MerkleRoot};
 
+        /// ZIP 248 `proofsOrchard` length for one action: 2720 + 2272 × `nActionsOrchard`
+        const ONE_ACTION_PROOF: usize = 2720 + 2272;
+
         let nu8 = u32::from(BranchId::Nu8);
-        let written = |deltas: &[(u64, i64)], effects: Vec<V7EffectBundleBytes>| {
+        let written = |expiry: u32,
+                       deltas: &[(u64, i64)],
+                       effects: Vec<V7EffectBundleBytes>,
+                       auth: Vec<V7AuthBundleBytes>| {
             let delta = |&(bundle, zats): &(u64, i64)| {
                 let bundle = BundleType::new(bundle).expect("a bundle type");
                 ValuePoolDeltaBytes::from_parts(bundle, BundleVariant::DEFAULT, zats)
                     .expect("a nonzero delta")
             };
             let deltas = deltas.iter().map(delta).collect();
-            let body = V7TransactionBodyBytes::from_parts(deltas, effects, Vec::new());
-            let tx = TransactionBytes::from_v7_parts(nu8, 20.into(), body.expect("canonical maps"));
+            let body = V7TransactionBodyBytes::from_parts(deltas, effects, auth);
+            let tx =
+                TransactionBytes::from_v7_parts(nu8, expiry.into(), body.expect("canonical maps"));
             let mut raw = Vec::new();
             tx.expect("NU8's branch id").write(&mut raw).expect("a Vec takes every write");
             raw
+        };
+        let transparent_auth = |inputs: usize, pq_inputs: usize| {
+            let unlocked = TransparentInputAuthBytes::from_parts(
+                SighashInfo::V0,
+                TransparentScriptBytes::from_bytes(vec![0x51]),
+            );
+            V7AuthBundleBytes::Transparent(TransparentAuthBytes::from_parts(
+                vec![unlocked.clone(); inputs],
+                vec![unlocked; pq_inputs],
+            ))
+        };
+        let sapling_auth = V7AuthBundleBytes::Sapling(V7SaplingAuthBytes::from_parts(
+            Some([5; 32]),
+            vec![[6; 192]],
+            vec![SaplingSignatureBytes::from_parts(SighashInfo::V0, [7; 64])],
+            vec![[8; 192]],
+            Some(SaplingSignatureBytes::from_parts(SighashInfo::V0, [9; 64])),
+        ));
+        let one_action_auth = || {
+            V7OrchardAuthBytes::from_parts(
+                Some([5; 32]),
+                vec![6; ONE_ACTION_PROOF],
+                vec![OrchardSignatureBytes::from_parts(SighashInfo::V0, [7; 64])],
+                Some(OrchardSignatureBytes::from_parts(SighashInfo::V0, [9; 64])),
+            )
         };
         let script = Script(zcash_script::script::Code(vec![0x51]));
         let output = |zats: i64| {
@@ -726,19 +899,23 @@ mod tests {
             BundleType::IRONWOOD.to_u64(),
             BundleType::ZIP233_NSM.to_u64(),
         );
+        // ZIP 248: coinbase delta = subsidy 500 − ⌊6 × fees 875 / 10⌋, expiry = its block height
         let coinbase = written(
-            &[(transparent_id, -1_375), (coinbase_id, 500), (fee_id, 875)],
-            vec![transparent(vec![], vec![output(1_375)], vec![], vec![]), coinbase_bundle()],
+            7,
+            &[(transparent_id, -850), (coinbase_id, -25), (fee_id, 875)],
+            vec![transparent(vec![], vec![output(850)], vec![], vec![]), coinbase_bundle()],
+            vec![],
         );
         let payment_deltas = [
             (transparent_id, 1_000),
             (sapling_id, 200),
-            (orchard_id, -50),
-            (ironwood_id, 25),
+            (orchard_id, 50),
+            (ironwood_id, -75),
             (fee_id, -875),
             (zip233_id, -300),
         ];
         let payment = written(
+            20,
             &payment_deltas,
             vec![
                 transparent(
@@ -749,7 +926,13 @@ mod tests {
                 ),
                 sapling,
                 orchard,
-                ironwood,
+                ironwood.clone(),
+            ],
+            vec![
+                transparent_auth(1, 1),
+                sapling_auth,
+                V7AuthBundleBytes::Orchard(one_action_auth()),
+                V7AuthBundleBytes::Ironwood(one_action_auth()),
             ],
         );
         let txid =
@@ -769,6 +952,10 @@ mod tests {
         let raw = [&crate::testing::encode_header(&header)[..], &[2], &coinbase, &payment].concat();
 
         let block = decode_block(&raw).expect("a v7 block decodes");
+        let header_bytes = crate::testing::encode_header(&header);
+        let two_coinbases = decode_block(&[&header_bytes[..], &[2], &coinbase, &coinbase].concat());
+        let refused = two_coinbases.map(|block| block.header().hash);
+        assert!(matches!(refused, Err(DecodeError::SecondCoinbase(1))), "2 coinbases: {refused:?}");
 
         let compact = |tag: u8| CompactCiphertext([tag; 52]);
         let pool_action = |tag: u8| OrchardAction {
@@ -797,7 +984,7 @@ mod tests {
                     coinbase: true,
                     inputs: vec![],
                     pq_inputs: vec![],
-                    outputs: vec![paid(1_375)],
+                    outputs: vec![paid(850)],
                 },
                 sprout: SproutData::default(),
                 sapling: SaplingData::default(),
@@ -823,8 +1010,11 @@ mod tests {
                     }],
                     value_balance: zats(200),
                 },
-                orchard: OrchardData { actions: vec![pool_action(0x20)], value_balance: zats(-50) },
-                ironwood: OrchardData { actions: vec![pool_action(0x30)], value_balance: zats(25) },
+                orchard: OrchardData { actions: vec![pool_action(0x20)], value_balance: zats(50) },
+                ironwood: OrchardData {
+                    actions: vec![pool_action(0x30)],
+                    value_balance: zats(-75),
+                },
                 zip233_delta: zats(-300),
             },
         ];
@@ -837,26 +1027,44 @@ mod tests {
 
         let over_supply = 21_000_000 * 100_000_000 + 1;
         let pq_over_supply = || transparent(vec![], vec![], vec![], vec![pq_output(over_supply)]);
-        let spending_coinbase =
-            || transparent(vec![input.clone()], vec![output(1_375)], vec![], vec![]);
-        let pq_spending_coinbase =
-            || transparent(vec![], vec![output(1_375)], vec![pq_input.clone()], vec![]);
+        let spending = || transparent(vec![input.clone()], vec![output(850)], vec![], vec![]);
+        let pq_spending = || transparent(vec![], vec![output(850)], vec![pq_input.clone()], vec![]);
+        let ironwood_auth = || vec![V7AuthBundleBytes::Ironwood(one_action_auth())];
+        type Refusal = fn(&V7ValidationError) -> bool;
         #[rustfmt::skip]
-        let refused = [
-            ("a PQ output > supply", written(&[(transparent_id, -over_supply)], vec![pq_over_supply()]),      "OutputValue(2100000000000001)"),
-            ("bundle type 7's delta", written(&[(fee_id, -5), (7, 5)], vec![]),                               "UnregisteredBundle { bundle_type: 7, variant: 0 }"),
-            ("Orchard delta > supply", written(&[(orchard_id, over_supply)], vec![]),                         "ValueBalance(2100000000000001)"),
-            ("a coinbase's input",   written(&[(coinbase_id, 500)], vec![spending_coinbase(), coinbase_bundle()]), "CoinbaseInputs(1)"),
-            ("a coinbase's PQ input", written(&[(coinbase_id, 500)], vec![pq_spending_coinbase(), coinbase_bundle()]), "CoinbaseInputs(1)"),
+        let refused: [(&str, Vec<u8>, Refusal); 7] = [
+            ("a PQ output > supply",
+             written(20, &[(transparent_id, -over_supply)], vec![pq_over_supply()], vec![]),
+             |r| matches!(r, V7ValidationError::Consensus(V7ConsensusError::InvalidPqOutputValue { index: 0 }))),
+            ("bundle type 7's delta",
+             written(20, &[(fee_id, -5), (7, 5)], vec![], vec![]),
+             |r| matches!(r, V7ValidationError::UnknownBundleType { .. })),
+            ("an Ironwood delta > supply",
+             written(20, &[(ironwood_id, over_supply)], vec![ironwood.clone()], ironwood_auth()),
+             |r| matches!(r, V7ValidationError::InvalidBundle { .. })),
+            ("a delta without its bundle",
+             written(20, &[(ironwood_id, 5), (fee_id, -5)], vec![], vec![]),
+             |r| matches!(r, V7ValidationError::MissingEffectBundle { .. })),
+            ("deltas that sum to 1",
+             written(20, &[(transparent_id, 876), (fee_id, -875)], vec![spending()], vec![transparent_auth(1, 0)]),
+             |r| matches!(r, V7ValidationError::Consensus(V7ConsensusError::ValueImbalance { sum: 1 }))),
+            ("a coinbase's input",
+             written(7, &[(coinbase_id, 500)], vec![spending(), coinbase_bundle()], vec![transparent_auth(1, 0)]),
+             |r| matches!(r, V7ValidationError::Consensus(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }))),
+            ("a coinbase's PQ input",
+             written(7, &[(coinbase_id, 500)], vec![pq_spending(), coinbase_bundle()], vec![transparent_auth(0, 1)]),
+             |r| matches!(r, V7ValidationError::Consensus(V7ConsensusError::CoinbaseTransparentInputs { tx_in_count: 1 }))),
         ];
-        for (case, raw, rejection) in refused {
+        for (case, raw, is_the_rule) in refused {
             let decoded = decode_transaction(&raw).map(|tx| tx.txid);
-            let named = decoded.as_ref().map_err(|refused| format!("{refused:?}"));
-            assert_eq!(named, Err(rejection.to_owned()), "{case}");
-            let prepared = prepare_transaction(&raw).map(|prepared| prepared.branch);
             assert!(
-                matches!(prepared, Ok(Some(BranchId::Nu8))),
-                "{case}: still prepares: {prepared:?}"
+                matches!(&decoded, Err(DecodeError::V7Rule(refused)) if is_the_rule(refused)),
+                "{case}: {decoded:?}"
+            );
+            let submitted = decode_prepared(&raw).map(|(prepared, _)| prepared.txid);
+            assert!(
+                matches!(&submitted, Err(DecodeError::V7Rule(refused)) if is_the_rule(refused)),
+                "{case}: refused on submission alike: {submitted:?}"
             );
         }
     }
@@ -867,8 +1075,8 @@ mod tests {
         let (_, at_ceiling) = raw_transaction(0, MAX_EXPIRY_HEIGHT);
         let (_, above) = raw_transaction(0, MAX_EXPIRY_HEIGHT + 1);
 
-        let at_ceiling = prepare_transaction(&at_ceiling).map(|prepared| prepared.expiry_height);
-        let above = prepare_transaction(&above).map(|prepared| prepared.expiry_height);
+        let at_ceiling = decode_prepared(&at_ceiling).map(|(prepared, _)| prepared.expiry_height);
+        let above = decode_prepared(&above).map(|(prepared, _)| prepared.expiry_height);
 
         let ceiling = BlockHeight::from(MAX_EXPIRY_HEIGHT);
         assert!(matches!(at_ceiling, Ok(Some(e)) if e == ceiling), "at ceiling: {at_ceiling:?}");
@@ -933,16 +1141,33 @@ mod tests {
 
         /// librustzcash-written txs of every format Zingod serves (Sapling v4, NU5 v5, NU6.3 v6
         /// with Ironwood, NU8 v7 with a ZIP 233 amount) decode to their source
+        ///
+        /// - v7: `arb_tx` keeps no consensus rule, so decode's verdict = librustzcash's typed
+        ///   rules on the same bytes, and the fields compared = the projection `v7` alone
         #[test]
         fn transactions_decode_to_their_source(tx in arb_any_served_format()) {
             let (tx, raw) = (&tx.0, written(&tx.0));
+            let compressed = read_whole(&raw).expect("librustzcash's byte tier reads its own bytes");
 
-            let decoded = decode_transaction(&raw).expect("decodes");
+            let decoded = match compressed.body() {
+                TransactionBodyBytes::V7(body) => {
+                    let verdict = decode_transaction(&raw).map(|decoded| decoded.txid);
+                    let typed = Librustzcash::read(&raw[..], tx.consensus_branch_id())
+                        .expect("librustzcash reads its own bytes")
+                        .check_v7_consensus_rules();
+                    prop_assert_eq!(
+                        verdict.is_ok(),
+                        typed.is_ok(),
+                        "v7 rules: zingod {:?} vs librustzcash's typed {:?}",
+                        verdict,
+                        typed
+                    );
+                    v7(compressed.txid(), body).expect("a v7 body projects")
+                }
+                _ => decode_transaction(&raw).expect("decodes"),
+            };
 
-            // bytes = the truth: librustzcash's reference parse of them = txid oracle
-            let reference = Librustzcash::read(&raw[..], tx.consensus_branch_id())
-                .expect("librustzcash reads its own bytes");
-            prop_assert_eq!(decoded.txid, reference.txid(), "txid");
+            prop_assert_eq!(decoded.txid, tx.txid(), "txid: bytes vs the source's typed digest");
             let transparent = tx.transparent_bundle();
             let spent: Vec<OutPoint> = decoded.transparent.inputs.clone();
             let source_spent: Vec<OutPoint> =
@@ -1015,7 +1240,9 @@ mod tests {
             let (tx, raw) = (&tx.0, written(&tx.0));
             let expiry = u32::from(tx.expiry_height());
 
-            let prepared = prepare_transaction(&raw);
+            // `prepared` itself: `arb_tx`'s v7 draws break ZIP 248 rules `decode_prepared` refuses
+            let prepare = |raw: &[u8]| read_whole(raw).and_then(|tx| prepared(&tx));
+            let prepared = prepare(&raw);
 
             if expiry > MAX_EXPIRY_HEIGHT {
                 let refused = prepared.map(|p| p.txid);
@@ -1032,10 +1259,10 @@ mod tests {
             let embeds = !matches!(tx.version(), TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4);
             let branch = embeds.then(|| tx.consensus_branch_id());
             prop_assert_eq!(prepared.branch, branch, "branch id, embedded from v5 on");
-            let padded = prepare_transaction(&[&raw[..], &[0]].concat()).map(|p| p.txid);
+            let padded = prepare(&[&raw[..], &[0]].concat()).map(|p| p.txid);
             let padded_named = matches!(padded, Err(DecodeError::Trailing(1)));
             prop_assert!(padded_named, "padded by 1 byte: {:?}", padded);
-            let truncated = prepare_transaction(&raw[..raw.len() - 1]).map(|p| p.txid);
+            let truncated = prepare(&raw[..raw.len() - 1]).map(|p| p.txid);
             let truncated_named = matches!(truncated, Err(DecodeError::Malformed(_)));
             prop_assert!(truncated_named, "last byte cut: {:?}", truncated);
         }
@@ -1045,13 +1272,14 @@ mod tests {
     #[test]
     fn bip34_heights_decode_in_every_push_form() {
         #[rustfmt::skip]
-        let cases: [(&[u8], Option<u32>); 8] = [
+        let cases: [(&[u8], Option<u32>); 9] = [
             (&[0x51],                         Some(1)),
             (&[0x60],                         Some(16)),
             (&[0x01, 0x11],                   Some(17)),
             (&[0x02, 0x80, 0x00],             Some(128)),
             (&[0x03, 0x40, 0x42, 0x0f],       Some(1_000_000)),
-            (&[0x04, 0x2f, 0x4f, 0x34, 0x00], Some(3_428_143)),
+            (&[0x03, 0x2f, 0x4f, 0x34],       Some(3_428_143)),
+            (&[0x04, 0x00, 0x00, 0x80, 0x00], Some(8_388_608)),
             (&[0x03, 0x40, 0x42],             None),
             (&[0x00],                         None),
         ];
