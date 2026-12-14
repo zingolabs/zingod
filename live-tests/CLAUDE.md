@@ -24,6 +24,10 @@ that takes eight booleans. No DRY within live tests, including no shared
 assertion helpers. No comments in a test body; one that earns its place is 1-2
 lines and informative.
 
+One exception: the `sync` profiles are one scenario on two chains, so their probe bodies live
+in `sync/tests/checks/mod.rs`, one `pub` fn per probe, named as the probe. Each profile still
+writes out its own topology, constants and probe registrations.
+
 ```rust
 let mut env = TestEnv::builder().ready_timeout(READY);
 let validator = env.add_validator(Validator::zebrad("6.2.3").regtest());

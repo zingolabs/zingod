@@ -5595,9 +5595,9 @@ dependencies = [
 
 [[package]]
 name = "ztest"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ec202a679bc7310ccde7c53702537c25e25883c52453c768e8ab9a11e917d28"
+checksum = "0fd1616093701f814b8c5a539859a25a91b884da4da39af6c0b7713787305834"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5671,9 +5671,9 @@ dependencies = [
 
 [[package]]
 name = "ztest_attr"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673876b45ec01b42860941874ac51655a316b355830ee10436bf8405a54577e3"
+checksum = "06c2b785f8e56149c6df1a022a84b92c845593402b0834def7c2bf03bb16e71b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -5681,9 +5681,9 @@ dependencies = [
 
 [[package]]
 name = "ztest_macros"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70da2cb12c2e80761b0df8e56a57c530a0614ce54cbc03483f58c6452bb3d998"
+checksum = "3360a608d89c8b24d94c90a2cb22c4e44b31586fee1c7f044bec2b592968452b"
 dependencies = [
  "proc-macro2",
  "quote",

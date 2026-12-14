@@ -12,7 +12,7 @@ tests in `live-tests/` run a deployed zingod against a real zebrad on Kubernetes
 | `live-tests/clientless`          | zingod's gRPC answers checked against the validator as oracle, with no wallet      |
 | `live-tests/e2e`                 | a real wallet syncing and sending through zingod's gRPC to a live validator        |
 | `live-tests/non-finalized-state` | reorgs forced on a regtest zebrad, checked across every index ([README](https://github.com/zingolabs/zingod/blob/main/live-tests/non-finalized-state/README.md)) |
-| `live-tests/sync`                | the long-running mainnet profiles `zingod_index_construction` and `zingod_index_crash_consistency` |
+| `live-tests/sync`                | the long-running live-tip profiles `zingod_index_construction` (mainnet) and `zingod_testnet_index_construction` (testnet) |
 
 `live-tests/` is a standalone Cargo workspace, and `live-tests/sync/` a second one nested inside
 it, each with its own lock. The rules for writing live tests: [live-tests/CLAUDE.md](https://github.com/zingolabs/zingod/blob/main/live-tests/CLAUDE.md).
@@ -77,7 +77,7 @@ ztest run --no-cleanup -p clientless       # keep each test's namespace (pods, l
 
 cd sync                                    # now in live-tests/sync
 ztest sync start zingod_index_construction --watch
-ztest sync start zingod_index_crash_consistency
+ztest sync start zingod_testnet_index_construction
 ```
 
 `ztest run` MUST be launched from `live-tests/` and `ztest sync` from `live-tests/sync/`: neither

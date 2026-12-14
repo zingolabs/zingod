@@ -8,15 +8,15 @@ resolver = "2"
 
 [package]
 name = "sync"
-description = "Chain-sync profiles with Zingod as the system under test: zingod builds its index to the mainnet tip, then each index is held to zebra. Each is a `#[ztest::sync_test]` launched via `ztest sync start`."
+description = "Chain-sync profiles with Zingod as the system under test: zingod builds its index to the mainnet or testnet tip, then each index is held to zebra. Each is a `#[ztest::sync_test]` launched via `ztest sync start`."
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
-# Each profile carries its own probes and oracles (live-tests/CLAUDE.md: no shared assertions)
+# Each profile registers its own probes; their bodies = `tests/checks/` (one scenario, two chains)
 [dev-dependencies]
-ztest = "0.2.0"
+ztest = "0.2.4"
 tokio = { version = "1.38", features = ["full"] }
 serde_json = "1.0"
 anyhow = "1.0.104"
