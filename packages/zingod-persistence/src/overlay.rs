@@ -6,6 +6,7 @@
 
 use std::{
     fmt,
+    num::NonZeroUsize,
     ops::{Bound, Range},
     sync::Arc,
 };
@@ -385,6 +386,33 @@ impl<V: MapRead, A: AppliedLayer + Send + Sync> MapRead for OverlayView<V, A> {
         // two sorted runs, no key in both (an above key masks durable's) → one merge pass
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         Some(rows)
+    }
+
+    /// Durable's page + the rows above below its `next` (a removal above masks a durable row)
+    fn page(
+        &self,
+        table: MapId,
+        start: &[u8],
+        end: &[u8],
+        limit: NonZeroUsize,
+    ) -> (Vec<(Bytes, Bytes)>, Option<Bytes>) {
+        let (durable, durable_next) = self.durable.page(table, start, end, limit);
+        let end = durable_next.as_deref().unwrap_or(end);
+        let above = self.above.rows(table, start, end);
+        let masked = |key: &Bytes| above.binary_search_by(|(other, _)| other.cmp(key)).is_ok();
+        let mut rows: Vec<(Bytes, Bytes)> =
+            durable.into_iter().filter(|(key, _)| !masked(key)).collect();
+        rows.extend(above.iter().filter_map(|(key, entry)| match entry {
+            Entry::Value(value) => Some((key.clone(), value.clone())),
+            Entry::Removed => None,
+        }));
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let next = match rows.get(limit.get()) {
+            Some((over, _)) => Some(over.clone()),
+            None => durable_next,
+        };
+        rows.truncate(limit.get());
+        (rows, next)
     }
 }
 

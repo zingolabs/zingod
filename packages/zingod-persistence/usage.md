@@ -43,6 +43,7 @@ store.commit()?;                                       // durable, then visible 
 let view = store.durable();                            // what serving pins
 view.sequence(BLOCKS).records(a..b);                   // zero-copy slices of the mapping
 view.map(SPENT).range(&start, &end, limit);            // [start, end); None = more than `limit`
+view.map(SPENT).page(&start, &end, limit);             // its first `limit` rows + the key to resume at
 ```
 
 An index owns only its `FORMAT`, its `TABLES` and its record layouts (named `encode` / `decode`
@@ -83,7 +84,8 @@ key: inserted at most once, removed at most once, never re-inserted, and never b
 removed by one block. This is RocksDB's `SingleDelete`, and it keeps everything simple: a key has
 at most one value row and one tombstone row anywhere, so no answer depends on segment order.
 
-- A removed key reads absent from `value`, `values` and `range` (whose `limit` counts live rows).
+- A removed key reads absent from `value`, `values`, `range` and `page` (their `limit` counts live
+  rows).
 - A removal of a key still in the write buffer cancels there; neither row reaches disk.
 - Otherwise it is written as a tombstone row. A point read checks every segment whose filter admits
   the key, and a tombstone in any of them means absent.
