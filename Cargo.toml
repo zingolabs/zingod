@@ -156,17 +156,18 @@ opt-level = 3
 
 # Lazy point decompression (`CompressedTransaction`: block decode w/o curve arithmetic) on the NU8 pre-releases
 # - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v8-pre1, one rev graph-wide
-#   (= the zebra fork's own patch rev: one version of every type crossing between them)
+#   (this patch also sets the zebra fork's: one version of every type crossing between them)
+# - rev = `TransactionBytes::check_v7_encoded_rules` (ZIP 248 rules w/o curve arithmetic)
 # - drop once `CompressedTransaction` ships in a zcash_primitives release
 [patch.crates-io]
-zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
-f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
 
 # Release codegen a profiler can attribute to source lines (`release` stays lean)
 # - Frame pointers = other half, no Cargo key for them: pass
