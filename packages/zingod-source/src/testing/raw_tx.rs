@@ -2,9 +2,10 @@
 
 use zcash_primitives::transaction::bytes::{
     BundleType, BundleVariant, LegacyTransactionBodyBytes, LegacyTransparentBundleBytes,
-    LegacyTransparentInputBytes, PqOutputBytes, TransactionBodyBytes, TransactionBytes,
-    TransparentEffectsBytes, TransparentInputEffectingBytes, TransparentOutputBytes,
-    TransparentOutputValueBytes, V4SaplingBundleBytes, V5TransactionBodyBytes, V7EffectBundleBytes,
+    LegacyTransparentInputBytes, PqOutputBytes, SighashInfo, TransactionBodyBytes,
+    TransactionBytes, TransparentAuthBytes, TransparentEffectsBytes, TransparentInputAuthBytes,
+    TransparentInputEffectingBytes, TransparentOutputBytes, TransparentOutputValueBytes,
+    V4SaplingBundleBytes, V5TransactionBodyBytes, V7AuthBundleBytes, V7EffectBundleBytes,
     V7TransactionBodyBytes, ValuePoolDeltaBytes,
 };
 use zcash_primitives::transaction::{CompressedTransaction, TxVersion};
@@ -93,7 +94,19 @@ pub fn raw_v7_transparent(
         fee => vec![delta(BundleType::TRANSPARENT, fee), delta(BundleType::FEE, -fee)],
     };
     let effects = vec![V7EffectBundleBytes::Transparent(effects)];
-    let body = V7TransactionBodyBytes::from_parts(deltas, effects, Vec::new());
+    let unsigned = |_: &OutPoint| {
+        TransparentInputAuthBytes::from_parts(SighashInfo::V0, (&Script::default()).into())
+    };
+    let auth = TransparentAuthBytes::from_parts(
+        spends.iter().map(unsigned).collect(),
+        pq_spends.iter().map(unsigned).collect(),
+    );
+    // ZIP 248: transparent authorizing data present iff the bundle has inputs
+    let auth = match spends.len() + pq_spends.len() {
+        0 => Vec::new(),
+        _ => vec![V7AuthBundleBytes::Transparent(auth)],
+    };
+    let body = V7TransactionBodyBytes::from_parts(deltas, effects, auth);
     let branch = u32::from(BranchId::Nu8);
     let tx = TransactionBytes::from_v7_parts(branch, 0.into(), body.expect("canonical maps"));
     encoded(&tx.expect("NU8's branch id"))
