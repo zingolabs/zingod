@@ -11,7 +11,7 @@ use zcash_protocol::TxId;
 use zcash_transparent::bundle::OutPoint;
 use zingod_persistence::MapRead;
 
-use crate::{address::ReceiverKey, Receiver, TransparentAddressReader};
+use crate::{address::ReceiverKey, layout::Received, Receiver, TransparentAddressReader};
 
 /// - never an empty result (gap-limit walk must tell "no transactions" from "cannot tell")
 /// - transport maps these onto gRPC codes (no transport named in this crate)
@@ -45,6 +45,15 @@ fn keys<R: Copy + Into<Receiver>>(receivers: &[R]) -> Vec<ReceiverKey> {
     receivers.iter().map(|&receiver| ReceiverKey::from(receiver.into())).collect()
 }
 
+fn utxos(unspent: Vec<Vec<Received>>) -> Vec<Vec<AddressUtxo>> {
+    let utxo = |row: Received| AddressUtxo {
+        outpoint: OutPoint::new(row.txid.into(), row.vout),
+        height: row.height,
+        value: row.value,
+    };
+    unspent.into_iter().map(|rows| rows.into_iter().map(utxo).collect()).collect()
+}
+
 impl<V: MapRead> TransparentAddressReader<V> {
     fn too_many(&self) -> ServeError {
         ServeError::TooManyRows { limit: self.max_rows().get() }
@@ -57,21 +66,24 @@ impl<V: MapRead> TransparentAddressReader<V> {
         receivers: &[R],
         start: BlockHeight,
     ) -> Result<Vec<Vec<AddressUtxo>>, ServeError> {
-        let unspent = self
-            .unspent(&keys(receivers), start, self.max_rows().get())
-            .ok_or_else(|| self.too_many())?;
-        Ok(unspent
-            .into_iter()
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| AddressUtxo {
-                        outpoint: OutPoint::new(row.txid.into(), row.vout),
-                        height: row.height,
-                        value: row.value,
-                    })
-                    .collect()
-            })
-            .collect())
+        let unspent = self.unspent(&keys(receivers), start, self.max_rows().get());
+        Ok(utxos(unspent.ok_or_else(|| self.too_many())?))
+    }
+
+    /// `GetAddressUtxos` with `maxEntries`: per receiver its first `at_most`
+    /// [`utxos_of`](Self::utxos_of) + the rest of that last one's height (enough for the first
+    /// `at_most` of all of them merged by height)
+    ///
+    /// - row budget = rows walked, not rows held (a paged walk of any address fits it)
+    pub fn first_utxos_of<R: Copy + Into<Receiver>>(
+        &self,
+        receivers: &[R],
+        start: BlockHeight,
+        at_most: NonZeroUsize,
+    ) -> Result<Vec<Vec<AddressUtxo>>, ServeError> {
+        let limit = self.max_rows().get();
+        let unspent = self.first_unspent_of(&keys(receivers), start, at_most, limit);
+        Ok(utxos(unspent.ok_or_else(|| self.too_many())?))
     }
 
     /// `GetTaddressBalance`: sum of everything unspent, all of history, per receiver in
@@ -219,6 +231,69 @@ mod tests {
         let touching = reader.transactions(&paid, h(2), h(2));
         assert_eq!(touching, Ok(vec![]), "paid's transactions from 2 (tip 1)");
         assert_eq!(reader.utxos_of(&[paid], h(2)), Ok(vec![vec![]]), "paid's utxos from 2 (tip 1)");
+    }
+
+    /// - `alice` paid 10 at 1 (spent at 5), 20 + 21 at 2, 30 at 3, 40 at 4; 0..=3 durable, 4..=5
+    ///   buffered
+    /// - Capped walk = her first `at_most` utxos + the rest of that last one's height
+    /// - Row budget counts only the rows walked → answers where the uncapped walk is refused
+    #[test]
+    fn a_capped_utxo_walk_stops_at_the_height_holding_its_last_entry() {
+        let (pays_alice, pays_bob) = (p2pkh([0x01; 20]), p2pkh([0x02; 20]));
+        let alice = TransparentAddress::PublicKeyHash([0x01; 20]);
+        let bob = TransparentAddress::PublicKeyHash([0x02; 20]);
+        let mut chain = MockChain::regtest();
+        let one = chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, 10)));
+        let two = chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, 20).pay(&pays_alice, 21)));
+        let three = chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, 30)));
+        let four = chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, 40)));
+        let spent = chain.output(one, 0, 0);
+        let five = chain.mine(|b| b.tx(|t| t.spend(spent).pay(&pays_bob, 9)));
+        let mut store = open(&SimFs::new(), &SCHEMA, NonZeroUsize::MAX);
+        for (height, block) in chain.blocks(five).iter().enumerate() {
+            let mut changes = store.changes(block.block_ref());
+            fold(&TransparentAddressReader::new(store.applied()), block, &mut changes);
+            store.apply(changes);
+            if height == 3 {
+                store.commit().expect("SimFs commit");
+            }
+        }
+        let utxo = |block, vout, height, zats| AddressUtxo {
+            outpoint: chain.output(block, 0, vout),
+            height: h(height),
+            value: Zatoshis::from_u64(zats).expect("in supply"),
+        };
+        let (at_two, also_at_two) = (utxo(two, 0, 2, 20), utxo(two, 1, 2, 21));
+        let (at_three, at_four) = (utxo(three, 0, 3, 30), utxo(four, 0, 4, 40));
+        let bobs = AddressUtxo { outpoint: chain.output(five, 1, 0), ..utxo(five, 0, 5, 9) };
+        let budget = |rows: usize| {
+            TransparentAddressReader::new(store.applied())
+                .with_max_rows(NonZeroUsize::new(rows).expect("non-zero"))
+        };
+        let first = |count: usize| NonZeroUsize::new(count).expect("non-zero");
+        let over = |limit: usize| ServeError::TooManyRows { limit };
+
+        // rows walked for alice's first utxo: 1 (spent) + 2 (her first's whole height)
+        let walked = budget(3);
+        let whole_height = vec![at_two.clone(), also_at_two.clone()];
+        let capped = walked.first_utxos_of(&[alice], h(0), first(1));
+        assert_eq!(capped, Ok(vec![whole_height.clone()]), "budget 3: alice's first 1 from 0");
+        let uncapped = walked.utxos_of(&[alice], h(0));
+        assert_eq!(uncapped, Err(over(3)), "budget 3: all of alice's 5 rows");
+        let capped = budget(2).first_utxos_of(&[alice], h(0), first(1));
+        assert_eq!(capped, Err(over(2)), "budget 2: alice's first 1 from 0 walks 3 rows");
+        let capped = budget(1).first_utxos_of(&[alice], h(3), first(1));
+        assert_eq!(capped, Ok(vec![vec![at_three.clone()]]), "budget 1: alice's first 1 from 3");
+
+        let roomy = budget(100);
+        let both = roomy.first_utxos_of(&[alice, bob], h(0), first(1));
+        assert_eq!(both, Ok(vec![whole_height, vec![bobs]]), "first 1 of each of [alice, bob]");
+        let three_deep = roomy.first_utxos_of(&[alice], h(0), first(3));
+        let expected = vec![at_two, also_at_two, at_three, at_four];
+        assert_eq!(three_deep, Ok(vec![expected[..3].to_vec()]), "alice's first 3 from 0");
+        let every = roomy.first_utxos_of(&[alice], h(0), first(9));
+        assert_eq!(every, roomy.utxos_of(&[alice], h(0)), "alice's first 9 = all she holds");
+        assert_eq!(every, Ok(vec![expected]), "alice's first 9 from 0");
     }
 
     /// - Row budget = receives across every address of a request, durable + buffered alike

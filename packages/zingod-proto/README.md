@@ -21,9 +21,10 @@ the `bytes::Bytes` fields.
   (Zingod's zebra fork). Zingod is a client (`zingod-source`: push streams and block
   fetch, `[[trusted_validators]] indexer_address`); the server half serves tests'
   fake zebrad.
-- `LIGHTWALLET_PROTOCOL_VERSION` — the vendored release (newest
-  `lightwallet-protocol/CHANGELOG.md` heading), served as
-  `LightdInfo.lightwalletProtocolVersion`.
+- `LIGHTWALLET_PROTOCOL_VERSION` — the newest release the vendored protos hold (newest
+  `## [vX.Y.Z]` heading of `lightwallet-protocol/CHANGELOG.md`), served as
+  `LightdInfo.lightwalletProtocolVersion`. An `[Unreleased]` section adds no version: upstream
+  has not numbered it, so its additions are stated only by their own `LightdInfo` flags.
 - `FILE_DESCRIPTOR_SET` — the encoded descriptors of `service.proto` and
   `compact_formats.proto`, comments included: what `zingod-grpc`'s server reflection answers from.
 - `frame` — gRPC length-prefixed framing (`[0x00][len u32 BE][message]`):
@@ -34,14 +35,18 @@ the `bytes::Bytes` fields.
 ## Layout
 
 ```text
-lightwallet-protocol/walletrpc/   upstream protos (release: CHANGELOG.md), with local edits
+lightwallet-protocol/walletrpc/   upstream protos (contents: CHANGELOG.md), with local edits
 proto/compact_formats.proto       → symlink into lightwallet-protocol/
 proto/service.proto               → symlink into lightwallet-protocol/
 proto/zebra_indexer.proto         zebra's indexer.proto + GetBlockRange
 ```
 
+Vendored from upstream `main` at commit `04ebce1` (zcash/lightwallet-protocol#39): `v0.6.0`
+plus the `[Unreleased]` post-quantum transparent additions, which no tag holds yet.
+
 Local edits to upstream `service.proto`: `Ping` / `Duration` / `PingResponse`
-and `GetBlockNullifiers` removed; `GetBlockRangeNullifiers` marked deprecated and
+and `GetBlockNullifiers` removed (`StandardFee` moved below `GetAddressUtxosReplyList` with
+them); `GetBlockRangeNullifiers` (deprecated upstream) commented
 TODO: REMOVE (served only while wallets call it); `GetTaddressTxids` marked
 `option deprecated = true` and kept — see
 [the book](../../book/src/wallets/methods.md#deprecated-and-unsupported).
@@ -54,5 +59,6 @@ committed. `CompactTxStreamer` is generated client-only: `zingod-grpc` serves it
 by dispatching on the request path, not through a tonic server.
 
 To move to a new upstream release, replace `lightwallet-protocol/` with that
-tag's contents, re-apply the local edits above, and record the change in a
+tag's contents (`CHANGELOG.md`, `LICENSE`, `README.md`, `walletrpc/`), re-apply the local
+edits above, update the vendored commit named above, and record the change in a
 `.changeset/` file ([RELEASING.md](../../RELEASING.md)).

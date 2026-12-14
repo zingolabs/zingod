@@ -7,6 +7,7 @@
 use bytes::Bytes;
 use prost::Message;
 use zcash_protocol::value::Zatoshis;
+use zcash_transparent::bundle::OutPoint;
 use zingod_primitives::types::{
     Block, BlockFees, Fee, OrchardAction, Transaction, TransparentLock, TreeSize, TreeSizes,
 };
@@ -66,8 +67,11 @@ pub(crate) fn decode_chain_metadata(metadata: &compact_formats::ChainMetadata) -
 /// `tx` → `CompactTx`
 ///
 /// - `index` = position in block (mempool: stream slot)
-/// - `fee` = `None` (coinbase, unpriced mempool tx) or >= 2^32 → 0 (zingod policy: `uint32`
-///   "present if the server can provide it", no presence bit)
+/// - `fee` = `None` (coinbase, unpriced mempool tx) or >= 2^32 → 0 (`uint32`, no presence bit:
+///   0 = unreported, never truncated)
+/// - v7: derived like any version's (`Transaction::fee`) = −its ZIP 248 fee delta on a valid
+///   chain, as `CompactTx.fee` specifies (the delta itself unread)
+/// - `pqVout[j].index` = its outpoint index (ZIP 273: legacy count + `j`)
 pub fn compact_tx(
     index: u64,
     tx: &Transaction,
@@ -80,6 +84,29 @@ pub fn compact_tx(
         ephemeral_key: action.ephemeral_key.0.to_vec(),
         ciphertext: action.enc_ciphertext.0.to_vec(),
     };
+
+    let prevout = |input: &OutPoint| compact_formats::CompactTxIn {
+        prevout_txid: input.hash().to_vec(),
+        prevout_index: input.n(),
+    };
+    // `outputs` position = outpoint index (legacy first, so `vout` positions stay outpoint indexes)
+    let mut vout = Vec::new();
+    let mut pq_vout = Vec::new();
+    for (index, output) in (0u32..).zip(&tx.transparent.outputs) {
+        let value = output.value.into_u64();
+        match &output.lock {
+            TransparentLock::Script(script) => {
+                vout.push(compact_formats::TxOut { value, script_pub_key: script.0 .0.clone() });
+            }
+            TransparentLock::Pq(lock) => pq_vout.push(compact_formats::CompactPqTxOut {
+                value,
+                format: u32::from(lock.format.to_byte()),
+                scheme: u32::from(lock.scheme.to_byte()),
+                commitment: lock.commitment.as_bytes().to_vec(),
+                index,
+            }),
+        }
+    }
 
     compact_formats::CompactTx {
         index,
@@ -103,38 +130,19 @@ pub fn compact_tx(
             .collect(),
         actions: tx.orchard.actions.iter().map(action).collect(),
         ironwood_actions: tx.ironwood.actions.iter().map(action).collect(),
-        vin: tx
-            .transparent
-            .inputs
-            .iter()
-            .map(|input| compact_formats::CompactTxIn {
-                prevout_txid: input.hash().to_vec(),
-                prevout_index: input.n(),
-            })
-            .collect(),
-        // post-quantum inputs + outputs (ZIP 273) unsent: `CompactTx` has no field for them yet
-        // (zcash/lightwallet-protocol#39); they follow the legacy outputs, so `vout` positions
-        // stay outpoint indexes
-        vout: tx
-            .transparent
-            .outputs
-            .iter()
-            .filter_map(|output| match &output.lock {
-                TransparentLock::Script(script) => Some(compact_formats::TxOut {
-                    value: output.value.into_u64(),
-                    script_pub_key: script.0 .0.clone(),
-                }),
-                TransparentLock::Pq(_) => None,
-            })
-            .collect(),
+        vin: tx.transparent.inputs.iter().map(prevout).collect(),
+        vout,
+        pq_vin: tx.transparent.pq_inputs.iter().map(prevout).collect(),
+        pq_vout,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use zingod_primitives::types::{CompactCiphertext, EphemeralKey, TreeSize};
+    use zcash_transparent::bundle::pq;
+    use zingod_primitives::types::{CompactCiphertext, EphemeralKey, PqLock, TreeSize};
     use zingod_proto::frame::framed_len;
-    use zingod_source::testing::{commitment, nullifier, p2pkh, MockChain};
+    use zingod_source::testing::{commitment, nullifier, p2pkh, raw_v7_transparent, MockChain};
 
     use super::*;
 
@@ -220,6 +228,8 @@ mod tests {
                         value: 12_345,
                         script_pub_key: alice.0 .0.clone(),
                     }],
+                    pq_vin: Vec::new(),
+                    pq_vout: Vec::new(),
                 },
             ],
             chain_metadata: Some(compact_formats::ChainMetadata {
@@ -232,6 +242,178 @@ mod tests {
             decoded, expected,
             "decoded record vs the block + fees + sizes it was built from"
         );
+    }
+
+    /// One block, two v7 txs (ZIP 273): slot 1 spends a legacy output to 1 legacy + 2 post-quantum
+    /// outputs, slot 2 spends the second of those to 1 post-quantum output
+    ///
+    /// - `pqVout[j].index` = legacy count + `j`, also where `vout` is empty
+    /// - `pqVin.prevoutIndex` = that index; `vin` / `vout` hold legacy only
+    /// - `fee` = what each v7 states
+    #[test]
+    fn post_quantum_inputs_and_outputs_encode_apart_from_legacy_under_their_outpoint_indexes() {
+        let alice = p2pkh([0xaa; 20]);
+        let lock = |fill: u8| PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([fill; 32]),
+        };
+        let (bonsai, other) = (lock(0xcc), lock(0xdd));
+        let mut chain = MockChain::regtest().genesis_with(|b| b.coinbase(|c| c.pay(&alice, 1_000)));
+        let funded = chain.output(chain.genesis(), 0, 0);
+        let pq_pays = [(bonsai, 400), (other, 200)];
+        let (funding, funding_raw) =
+            raw_v7_transparent(std::slice::from_ref(&funded), &[(&alice, 300)], &[], &pq_pays, 100);
+        let locked = OutPoint::new(funding.into(), 2);
+        let (moving, moving_raw) =
+            raw_v7_transparent(&[], &[], std::slice::from_ref(&locked), &[(bonsai, 150)], 50);
+        let one = chain.mine(|b| b.raw_tx(funding_raw).raw_tx(moving_raw));
+
+        let framed =
+            encode_compact_block(chain.block(one.hash), &chain.fees(one.hash), &TreeSizes::ZERO);
+        let decoded = compact_formats::CompactBlock::decode(&framed[FRAME_HEADER..])
+            .expect("decodes as proto");
+
+        let pq_out = |value, scheme, fill: u8, index| compact_formats::CompactPqTxOut {
+            value,
+            format: 0,
+            scheme,
+            commitment: vec![fill; 32],
+            index,
+        };
+        let expected = [
+            compact_formats::CompactTx {
+                index: 1,
+                txid: funding.as_ref().to_vec(),
+                fee: 100,
+                vin: vec![compact_formats::CompactTxIn {
+                    prevout_txid: funded.hash().to_vec(),
+                    prevout_index: 0,
+                }],
+                vout: vec![compact_formats::TxOut {
+                    value: 300,
+                    script_pub_key: alice.0 .0.clone(),
+                }],
+                pq_vout: vec![pq_out(400, 1, 0xcc, 1), pq_out(200, 1, 0xdd, 2)],
+                ..compact_formats::CompactTx::default()
+            },
+            compact_formats::CompactTx {
+                index: 2,
+                txid: moving.as_ref().to_vec(),
+                fee: 50,
+                pq_vin: vec![compact_formats::CompactTxIn {
+                    prevout_txid: funding.as_ref().to_vec(),
+                    prevout_index: 2,
+                }],
+                pq_vout: vec![pq_out(150, 1, 0xcc, 0)],
+                ..compact_formats::CompactTx::default()
+            },
+        ];
+        assert_eq!(
+            decoded.vtx[1..],
+            expected,
+            "decoded v7 txs vs the outpoints they were built on"
+        );
+    }
+
+    /// Testnet 4,732,458 (mined bytes) → the `CompactTx`s zebra's `getblock … 2` of it describes
+    ///
+    /// - coinbase: one Ironwood action, nothing transparent, no fee
+    /// - each spend: `pqVin` = its post-quantum prevout, `pqVout[j].index` = legacy count + `j`
+    /// - txids + prevout txids in protocol order (zebra displays them reversed)
+    #[test]
+    fn a_mined_v7_block_encodes_to_the_compact_txs_zebra_describes() {
+        use zingod_source::testing::fixtures::{block, V7_TESTNET};
+
+        let bytes = |hex: &str| const_hex::decode(hex).expect("hex");
+        let reversed = |hex: &str| bytes(hex).into_iter().rev().collect::<Vec<u8>>();
+        let p2pkh = |value| compact_formats::TxOut {
+            value,
+            script_pub_key: bytes("76a9141fe10fc0bcefbbd3dcf471283b01f7cd7864f2d488ac"),
+        };
+        let bonsai = |value, commitment: &str, index| compact_formats::CompactPqTxOut {
+            value,
+            format: 0,
+            scheme: 1,
+            commitment: bytes(commitment),
+            index,
+        };
+        let funding = |prevout_index| compact_formats::CompactTxIn {
+            prevout_txid: reversed(
+                "1f5390b764a25a508055949cb08a56cc2acf916940f8fe62b3cdb90b8139c8bc",
+            ),
+            prevout_index,
+        };
+        let expected = [
+            compact_formats::CompactTx {
+                index: 0,
+                txid: reversed("6b78e9d523ce1ba9e3042dd13e45d6dbfecb74a4dad47b75cfec19e963117913"),
+                ironwood_actions: vec![compact_formats::CompactOrchardAction {
+                    nullifier: bytes(
+                        "40e585899b6034e5fd6eebd931acf1b2912b6316f92f27c9e7fb23a1359fc116",
+                    ),
+                    cmx: bytes("f16ff37a6ff74c51c0baf47e8ef96e11fc3d56179d4353928abe816adef6f602"),
+                    ephemeral_key: bytes(
+                        "2930d9241e59e1aea79ee64f11044cd935f72527da3450c377672867db9cf58a",
+                    ),
+                    ciphertext: bytes(
+                        "b05fe7021aefbae5a14ae86e03cb00f10f8a62c850a94f7ee700b1c94783f3ee\
+                         9b9045c7b34641a806ae5d5d35c1ee56d6c014b8",
+                    ),
+                }],
+                ..compact_formats::CompactTx::default()
+            },
+            compact_formats::CompactTx {
+                index: 1,
+                txid: reversed("b30049bcb593e22da045936ecf0416771bab07443fb10efb8a31bf6523a3c73a"),
+                fee: 20_400,
+                vout: vec![p2pkh(46_561)],
+                pq_vin: vec![funding(37)],
+                pq_vout: vec![
+                    bonsai(
+                        76_248,
+                        "52d012bf63705e0be47cd994c89103f93f3b02b12c6cf45b33e276e701eeec00",
+                        1,
+                    ),
+                    bonsai(
+                        54_172,
+                        "e3d33b0aa2397a0dbd66bfc4bf0d0ee6be5507f1501cc19b7840974ac2d6fb43",
+                        2,
+                    ),
+                ],
+                ..compact_formats::CompactTx::default()
+            },
+            compact_formats::CompactTx {
+                index: 2,
+                txid: reversed("096925c4bdfb764bcac6829fb3d45bc7edc5f505093f5fff3d5b12eb6ab4c1dc"),
+                fee: 20_400,
+                vout: vec![p2pkh(8_426), p2pkh(2_790), p2pkh(46_973)],
+                pq_vin: vec![funding(32)],
+                pq_vout: vec![bonsai(
+                    74_449,
+                    "995c5e3e987ea402d1c3f8b18e7e8b52a4b56299a73647f2ac200b4621d8851b",
+                    3,
+                )],
+                ..compact_formats::CompactTx::default()
+            },
+        ];
+        // zebra's `valueZat` of each spend's prevout (the funding tx's outputs 37 and 32)
+        let spent = [None, Some(197_381), Some(153_038)];
+        let mined = zingod_source::decode_block(&block(V7_TESTNET)).expect("block decodes");
+
+        let encoded = (0u64..).zip(mined.transactions()).zip(spent).map(|((index, tx), spent)| {
+            let fee = spent.map(|zats| {
+                let spent = Zatoshis::from_u64(zats).expect("in supply");
+                match tx.fee(spent).expect("a mined tx pays a fee in range") {
+                    zingod_primitives::types::Fee::Paid(fee) => fee,
+                    zingod_primitives::types::Fee::Coinbase => panic!("tx {index}: a coinbase"),
+                }
+            });
+            compact_tx(index, tx, fee)
+        });
+
+        let encoded: Vec<compact_formats::CompactTx> = encoded.collect();
+        assert_eq!(encoded, expected, "testnet {V7_TESTNET}: zingod's compact txs vs zebra's");
     }
 
     /// Wire `fee` = `uint32`, no presence: unknown (coinbase, unpriced mempool tx) and past

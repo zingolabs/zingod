@@ -248,18 +248,28 @@ mod tests {
     async fn get_mempool_tx_caches_every_projection_on_its_first_ask_and_shapes_each_answer() {
         use prost::Message as _;
         use zcash_protocol::ShieldedPool;
+        use zcash_transparent::bundle::pq;
+        use zingod_primitives::types::PqLock;
         use zingod_proto::proto::compact_formats::CompactTx;
-        use zingod_source::testing::p2pkh;
+        use zingod_source::testing::{p2pkh, raw_v7_transparent};
 
         let (alice, zec) = (p2pkh([0xaa; 20]), 100_000_000u64);
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
         let mut chain = MockChain::regtest();
-        let funded =
-            chain.mine(|b| b.coinbase(|c| c.pay(&alice, zec).pay(&alice, zec).pay(&alice, zec)));
+        let funded = chain.mine(|b| {
+            b.coinbase(|c| c.pay(&alice, zec).pay(&alice, zec).pay(&alice, zec).pay(&alice, zec))
+        });
         let tip = chain.mine_empty(1);
         let node = chain.validator(tip);
-        let [a, b, c] = [0, 1, 2].map(|vout| chain.output(funded, 0, vout));
+        let [a, b, c, d] = [0, 1, 2, 3].map(|vout| chain.output(funded, 0, vout));
         let deposit = 1_000 - i64::try_from(zec).expect("1 ZEC fits i64");
+        let (_, locks) = raw_v7_transparent(&[d], &[], &[], &[(lock, zec - 1_000)], 1_000);
         let submitted = [
+            ("1 post-quantum output", chain.submit_raw(locks)),
             ("transparent", chain.submit(|t| t.spend(a).pay(&alice, zec - 1_000))),
             (
                 "2 sapling outputs",
@@ -286,9 +296,10 @@ mod tests {
         let mut router = live.router.clone();
         live.chain_view.set_chain(Some(HeaderChainSnapshot::of(&chain, tip)));
         let servable =
-            || live.grpc_snapshots.load().mempool().is_ok_and(|m| m.entries().count() == 3);
-        within("3 servable at the tip", until(servable)).await;
-        // per answered tx: (slot, which, (transparent ins, sapling outputs, orchard actions))
+            || live.grpc_snapshots.load().mempool().is_ok_and(|m| m.entries().count() == 4);
+        within("4 servable at the tip", until(servable)).await;
+        // per answered tx: (slot, which, (transparent ins, sapling outputs, orchard actions,
+        // post-quantum outputs))
         let mut ask = async |pool_types: Vec<i32>, exclude_txid_suffixes: Vec<Vec<u8>>| {
             let request = service::GetMempoolTxRequest { exclude_txid_suffixes, pool_types };
             let response = router
@@ -300,7 +311,8 @@ mod tests {
                 in_view_order.iter().find(|(_, id)| id.as_ref() == txid).map(|(which, _)| *which)
             };
             let row = |tx: CompactTx| {
-                (tx.index, which(&tx.txid), (tx.vin.len(), tx.outputs.len(), tx.actions.len()))
+                let parts = (tx.vin.len(), tx.outputs.len(), tx.actions.len(), tx.pq_vout.len());
+                (tx.index, which(&tx.txid), parts)
             };
             decode_frames::<CompactTx>(&chunks.concat()).into_iter().map(row).collect::<Vec<_>>()
         };
@@ -312,11 +324,12 @@ mod tests {
                 .filter(|e| e.projection.get_or_render(|| Err::<Bytes, ()>(())).is_err());
             unrendered.map(|entry| entry.txid).collect::<Vec<_>>()
         };
-        let every_pool = vec![1, 2, 3, 4];
+        let every_pool = vec![1, 2, 3, 4, 5];
         let parts = |which: &str| match which {
-            "transparent" => (1, 0, 0),
-            "2 sapling outputs" => (1, 2, 0),
-            _ => (1, 0, 1),
+            "transparent" => (1, 0, 0, 0),
+            "2 sapling outputs" => (1, 2, 0, 0),
+            "1 post-quantum output" => (1, 0, 0, 1),
+            _ => (1, 0, 1, 0),
         };
         let all: Vec<_> = (0u64..)
             .zip(in_view_order)
@@ -326,26 +339,34 @@ mod tests {
         assert_eq!(
             ask(every_pool.clone(), Vec::new()).await,
             all,
-            "every pool, slots 0..3, view order"
+            "every pool, slots 0..4, view order"
         );
         assert_eq!(unrendered(), Vec::new(), "every projection rendered by the first request");
 
-        let middle = in_view_order[1].1.as_ref()[28..].to_vec();
-        let without_middle = vec![(0, all[0].1, all[0].2), (1, all[2].1, all[2].2)];
+        let second = in_view_order[1].1.as_ref()[28..].to_vec();
+        let without_second =
+            vec![(0, all[0].1, all[0].2), (1, all[2].1, all[2].2), (2, all[3].1, all[3].2)];
         assert_eq!(
-            ask(every_pool.clone(), vec![middle]).await,
-            without_middle,
+            ask(every_pool.clone(), vec![second]).await,
+            without_second,
             "no gap at the excluded"
         );
 
-        let orchard_slot =
-            all.iter().position(|row| row.1 == Some("1 orchard action")).expect("listed");
-        let orchard_slot = u64::try_from(orchard_slot).expect("a slot of 3");
-        let orchard_only = vec![(orchard_slot, Some("1 orchard action"), (0, 0, 1))];
+        let slot_of = |which: &str| {
+            let slot = all.iter().position(|row| row.1 == Some(which)).expect("listed");
+            u64::try_from(slot).expect("a slot of 4")
+        };
+        let orchard = "1 orchard action";
         assert_eq!(
             ask(vec![3], Vec::new()).await,
-            orchard_only,
+            vec![(slot_of(orchard), Some(orchard), (0, 0, 1, 0))],
             "[ORCHARD]: emptied txs dropped, slots kept"
+        );
+        let locking = "1 post-quantum output";
+        assert_eq!(
+            ask(vec![5], Vec::new()).await,
+            vec![(slot_of(locking), Some(locking), (0, 0, 0, 1))],
+            "[PQ_TRANSPARENT]: its `pqVout` without its legacy `vin`"
         );
         assert_eq!(ask(every_pool, Vec::new()).await, all, "same answer from the cache");
     }

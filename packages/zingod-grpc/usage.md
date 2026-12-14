@@ -32,6 +32,15 @@ already stores are asked of it ([architecture §1](../../book/src/contributors/a
   `CompactTx.fee`, runs with compact-block. A disabled index's methods are `UNIMPLEMENTED`; for
   block-hash that is only the by-hash form of `GetBlock` and `GetTreeState`.
 - `lightwalletProtocolVersion` = the vendored protos' release (`zingod_proto::LIGHTWALLET_PROTOCOL_VERSION`).
+- An address argument is decoded by `routes::address::decode_receiver`: a P2PKH or P2SH
+  t-address, or a post-quantum lookup address, to the index's `Receiver`. Each rejection is an
+  `AddressError` variant, answered `INVALID_ARGUMENT` naming the address.
+  `encode_pq_lookup_address` writes the canonical form a post-quantum `GetAddressUtxosReply`
+  names.
+- `pqTransparentSupport` = the transparent-address index is in `RouteDeps::indexes`;
+  `pqCompactSupport` = the compact-block index is.
+- `GetAddressUtxos` asks each distinct receiver once. With `maxEntries` it reads through
+  `first_utxos_of`, so the index walk stops with the reply.
 - `SendTransaction` rejections: zebrad's `-1` answers that judge the transaction count as
   rejections; its other `-1`s (queue full, mempool disabled) do not.
 - Why the deprecated rows exist:

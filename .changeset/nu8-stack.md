@@ -14,15 +14,37 @@ default: minor
   the mempool report the fee the transaction states
 - ZIP 273 post-quantum transparent inputs and outputs are indexed: the UTXO set and fees count
   them, and the transparent-address index keeps what each post-quantum lock received in a new
-  `pq_receives` map. No RPC serves them yet: compact blocks carry the legacy `vin` and `vout`
-  only, and the address methods take legacy addresses only, until the light-client protocol
-  defines the fields (zcash/lightwallet-protocol#39)
-- **resync the transparent-address index** (delete its directory): its format is now 2, and a
-  format 1 directory is refused at start. No other index changes on disk
-- refused by name, not indexed: a block or mempool transaction with a value pool delta outside
-  ZIP 248's registry. Such a block does not decode, so nothing past it is indexed, and
+  `pq_receives` map
+- the vendored lightwallet-protocol moves to upstream `main` at `04ebce1`
+  (zcash/lightwallet-protocol#39, after `v0.6.0`, not yet tagged), and Zingod serves all of it:
+  - compact blocks and `GetMempoolTx` carry `CompactTx.pqVin` and `pqVout`, each output under
+    its outpoint index. `GetBlock` always includes them; `GetBlockRange` and `GetMempoolTx`
+    include them when `poolTypes` names the new `PQ_TRANSPARENT`, which `TRANSPARENT` does not
+    imply
+  - the address methods accept a post-quantum lookup address (a `tu` Unified Address whose only
+    receiver is one post-quantum receiver) beside legacy addresses, mixed in one request. A
+    post-quantum `GetAddressUtxosReply` names the canonical address, has no `script` and sets
+    `pq`
+  - `GetLightdInfo` sets `pqCompactSupport` when the compact-block index is enabled, and
+    `pqTransparentSupport` when the transparent-address index is. `lightwalletProtocolVersion`
+    stays `v0.6.0`, the newest tagged release: check the two flags, not the version, for
+    post-quantum support
+- `GetAddressUtxos` and its stream with `maxEntries` read only as far as the last entry they
+  return, so an address past the per-request row limit can be read in pages; before, the limit
+  refused it whatever `maxEntries` said. An address listed twice in one request, however it is
+  spelled, is answered once
+- **resync the transparent-address and compact-block indexes** (delete their directories): each
+  format is now 2, and a format 1 directory is refused at start. A compact-block record built
+  before this change lacks `pqVin` and `pqVout`. No other index changes on disk
+- refused by name, not indexed: a block or mempool v7 transaction that breaks a
+  transaction-local ZIP 248 consensus rule decidable without curve arithmetic (bundle
+  registry, required effecting and authorizing data, coinbase restrictions, delta signs and
+  ranges, deltas summing to zero, duplicate or null prevouts, undefined post-quantum
+  schemes), a block with a second coinbase, and a v4 transaction with a nonzero Sapling
+  balance and no Sapling spends or outputs. Such a block does not decode, so nothing past it
+  is indexed, and
   `GetMempoolTx` answers `INTERNAL` while a trusted validator's mempool holds such a
-  transaction; `SendTransaction` still relays one
+  transaction; `SendTransaction` refuses one as malformed and relays nothing
 - zingod-persistence: a manifest slot is 32 KiB per map table, 64 KiB at least, so an index of
   three maps fits at the default fanout; one- and two-map indexes keep their files
 - dependencies: librustzcash NU8 pre-releases (`zcash_primitives` 0.32, `zcash_protocol` 0.12,

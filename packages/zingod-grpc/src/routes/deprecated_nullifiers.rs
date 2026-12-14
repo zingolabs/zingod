@@ -22,13 +22,14 @@ use crate::wire;
 
 /// `GetBlockRangeNullifiers`
 ///
-/// - proto: MUST ignore a `TRANSPARENT` member (dropped before projection → `[TRANSPARENT]` alone
-///   = empty = shielded default, not "no pools")
+/// - proto: MUST ignore a `TRANSPARENT` / `PQ_TRANSPARENT` member (dropped before projection →
+///   those alone = empty = shielded default, not "no pools")
 pub(crate) fn get_block_range_nullifiers<V: zingod_persistence::PinnedView>(
     compact_blocks: CompactBlocks<'_, V>,
     mut range: service::BlockRange,
 ) -> Result<Response<Body>, Status> {
-    range.pool_types.retain(|&pool| pool != i32::from(service::PoolType::Transparent));
+    let ignored = [service::PoolType::Transparent, service::PoolType::PqTransparent].map(i32::from);
+    range.pool_types.retain(|pool| !ignored.contains(pool));
 
     let pools = args::pools(&range.pool_types)?;
     let blocks = compact_blocks.open_range(&range, pools)?;
@@ -67,6 +68,8 @@ fn nullifiers_only(mut block: compact_formats::CompactBlock) -> compact_formats:
         tx.outputs.clear();
         tx.vin.clear();
         tx.vout.clear();
+        tx.pq_vin.clear();
+        tx.pq_vout.clear();
         tx.actions = cut(std::mem::take(&mut tx.actions));
         tx.ironwood_actions = cut(std::mem::take(&mut tx.ironwood_actions));
     }
@@ -90,7 +93,8 @@ mod tests {
 
     /// TODO: REMOVE with the deprecated alias. Blocks 1..=4, each one tx spending sapling
     /// nullifier `0x30 + h`, orchard `0x70 + h`, ironwood `0x80 + h` and `0x90 + h`:
-    /// `[TRANSPARENT]` ignored (shielded default), each block = its nullifiers, all else gone
+    /// `[TRANSPARENT, PQ_TRANSPARENT]` ignored (shielded default), each block = its nullifiers,
+    /// all else gone
     #[tokio::test]
     async fn get_block_range_nullifiers_answers_only_each_blocks_nullifiers() {
         use prost::Message as _;
@@ -123,7 +127,9 @@ mod tests {
         let range = service::BlockRange {
             start: Some(service::BlockId { height: 1, hash: Vec::new() }),
             end: Some(service::BlockId { height: 4, hash: Vec::new() }),
-            pool_types: vec![i32::from(service::PoolType::Transparent)],
+            pool_types: [service::PoolType::Transparent, service::PoolType::PqTransparent]
+                .map(i32::from)
+                .to_vec(),
         };
         let request = framed_request(Method::GetBlockRangeNullifiers, range.encode_to_vec().into());
         let (chunks, status) = answer(router.call(request).await.expect("infallible")).await;

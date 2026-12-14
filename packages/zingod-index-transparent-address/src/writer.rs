@@ -196,22 +196,21 @@ mod tests {
 
     /// ZIP 273 over three blocks: genesis pays alice 1 000; block 1's v7 tx spends it, pays bob
     /// 300 (index 0) + lock `bonsai` 600 (index 1 = after the legacy output); block 2's v7 tx
-    /// spends that by a post-quantum input, pays `bonsai` 250 + `other` 300 (`bonsai`'s
-    /// commitment under another scheme)
+    /// spends that by a post-quantum input, pays `bonsai` 250 + `other` 300 (a second lock)
     ///
     /// - block 1's `BlockChanges`: the lock's receive in `pq_receives` only, bob's in `receives`
     /// - one request mixing locks and an address: each its own utxos and balance, the spent 600
-    ///   gone, same commitment + another scheme = another receiver
+    ///   gone
     /// - `as_of(1)`: the 600 still unspent
     #[test]
     fn a_post_quantum_output_is_received_by_its_lock_and_retired_by_a_post_quantum_input() {
         let zats = |n: u64| Zatoshis::from_u64(n).expect("in supply");
-        let lock = |scheme: u8| PqLock {
+        let lock = |fill: u8| PqLock {
             format: pq::Format::V0,
-            scheme: pq::Scheme::from_byte(scheme),
-            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([fill; 32]),
         };
-        let (bonsai, other) = (lock(1), lock(2));
+        let (bonsai, other) = (lock(0xcc), lock(0xdd));
         let bob = TransparentAddress::PublicKeyHash([0xb0; 20]);
         let mut chain =
             MockChain::regtest().genesis_with(|b| b.coinbase(|c| c.pay(&p2pkh([0xa1; 20]), 1_000)));
@@ -290,31 +289,45 @@ mod tests {
     }
 
     /// Ten one-block commits, crashed at every persistence point: each state reopens to a durable
-    /// prefix with its one unspent output and balance exact, takes the next block
+    /// prefix with each receiver's one unspent output and balance exact, takes the next block
     ///
     /// - write_buffer = 1 byte (each block commits as it arrives)
-    /// - block `h`'s coinbase pays alice `h + 1` zats (vout 0), its tx spends block `h - 1`'s
+    /// - block `h`'s coinbase pays alice `h + 1` zats (vout 0); its v7 tx spends block `h - 1`'s
+    ///   coinbase + its tx's lock output, pays the lock `h` zats (index 0: no legacy output)
     #[tokio::test]
     async fn every_crash_state_of_one_block_commits_reopens_to_a_durable_prefix() {
         let alice = TransparentAddress::PublicKeyHash([0xa1; 20]);
         let pays_alice = p2pkh([0xa1; 20]);
+        let lock = PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes([0xcc; 32]),
+        };
+        let asked = [Receiver::Address(alice), Receiver::Pq(lock)];
         let mut chain =
             MockChain::regtest().genesis_with(|b| b.coinbase(|c| c.pay(&pays_alice, 1)));
         for height in 1u8..=10 {
-            let paid = u64::from(height) + 1;
-            let previous = chain.output(chain.tip(), 0, 0);
-            chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, paid)).tx(|t| t.spend(previous)));
+            let paid = u64::from(height);
+            let coinbase = chain.output(chain.tip(), 0, 0);
+            let locked: Vec<OutPoint> =
+                (height > 1).then(|| chain.output(chain.tip(), 1, 0)).into_iter().collect();
+            let fee = if height > 1 { paid - 1 } else { 0 };
+            let (_, raw) = raw_v7_transparent(&[coinbase], &[], &locked, &[(lock, paid)], fee);
+            chain.mine(|b| b.coinbase(|c| c.pay(&pays_alice, paid + 1)).raw_tx(raw));
         }
         let blocks = chain.blocks(chain.tip());
-        // `count` blocks held: alice's one unspent = block `count - 1`'s coinbase, worth `count`
-        let unspent_after = |count: u32| -> Vec<AddressUtxo> {
-            let Some(last) = count.checked_sub(1) else { return Vec::new() };
-            let value = Zatoshis::from_u64(u64::from(count)).expect("in supply");
-            vec![AddressUtxo {
-                outpoint: chain.output(chain.at(h(last)), 0, 0),
+        // `count` blocks held, last = `count - 1`: alice's one unspent = its coinbase, worth
+        // `count`; the lock's = its tx's output 0, worth `count - 1` (none at genesis)
+        let unspent_after = |count: u32| -> Vec<Vec<AddressUtxo>> {
+            let Some(last) = count.checked_sub(1) else { return vec![vec![], vec![]] };
+            let at = chain.at(h(last));
+            let utxo = |slot, value: u32| AddressUtxo {
+                outpoint: chain.output(at, slot, 0),
                 height: h(last),
-                value,
-            }]
+                value: Zatoshis::from_u64(u64::from(value)).expect("in supply"),
+            };
+            let locked = if last == 0 { vec![] } else { vec![utxo(1, last)] };
+            vec![vec![utxo(0, count)], locked]
         };
         let (fs, recording) = SimFs::recording();
         let mut writer = start(open(&fs, &SCHEMA, NonZeroUsize::MIN));
@@ -335,10 +348,12 @@ mod tests {
             let acked = [state.tag, state.tag + 1].map(|tag| tag.min(10));
             assert!(acked.contains(&u64::from(count)), "{label}: acknowledged {acked:?}");
             let reader = TransparentAddressReader::new(store.durable());
-            let balance = Zatoshis::from_u64(u64::from(count)).expect("in supply");
-            let utxos = reader.utxos_of(&[alice], h(0));
-            assert_eq!(utxos, Ok(vec![unspent_after(count)]), "{label}: alice's utxos");
-            assert_eq!(reader.balances(&[alice]), Ok(vec![balance]), "{label}: alice's balance");
+            let balances = [count, count.saturating_sub(1)]
+                .map(|zats| Zatoshis::from_u64(u64::from(zats)).expect("in supply"));
+            let utxos = reader.utxos_of(&asked, h(0));
+            assert_eq!(utxos, Ok(unspent_after(count)), "{label}: utxos of [alice, lock]");
+            let served = reader.balances(&asked);
+            assert_eq!(served, Ok(balances.to_vec()), "{label}: balances of [alice, lock]");
 
             let writer = start(store);
             writer.send(step(chain.block(chain.at(h(count)).hash))).await;
@@ -346,13 +361,16 @@ mod tests {
             let after = TransparentAddressReader::new(
                 open(&state.fs, &SCHEMA, NonZeroUsize::MAX).durable(),
             );
-            let utxos = after.utxos_of(&[alice], h(0));
-            assert_eq!(utxos, Ok(vec![unspent_after(count + 1)]), "{label}: utxos after next");
+            let utxos = after.utxos_of(&asked, h(0));
+            assert_eq!(utxos, Ok(unspent_after(count + 1)), "{label}: utxos after next");
         }
     }
 
-    /// Tracked addresses (p2pkh hashes), indexed by `Pay::owner`
-    const OWNERS: [[u8; 20]; 3] = [[0xa0; 20], [0xa1; 20], [0xa2; 20]];
+    /// Tracked receivers, by `Pay::owner`: 0..3 = these p2pkh hashes, 3 + 4 = Bonsai locks to
+    /// these commitments
+    const P2PKH: [[u8; 20]; 3] = [[0xa0; 20], [0xa1; 20], [0xa2; 20]];
+    const LOCKED: [[u8; 32]; 2] = [[0xcc; 32], [0xdd; 32]];
+    const OWNERS: usize = 5;
     /// Untracked p2pkh: genesis funds it, every planned tx spends it + pays the change back (vout
     /// last)
     const FAUCET: [u8; 20] = [0xff; 20];
@@ -375,7 +393,7 @@ mod tests {
     }
 
     fn block_plans() -> impl Strategy<Value = Vec<BlockPlan>> {
-        let pay = (0..OWNERS.len(), 1u64..1_000).prop_map(|(owner, zats)| Pay { owner, zats });
+        let pay = (0..OWNERS, 1u64..1_000).prop_map(|(owner, zats)| Pay { owner, zats });
         let plan = (vec(pay, 0..3), vec(0usize..4, 0..3))
             .prop_map(|(pays, spends)| BlockPlan { pays, spends });
         vec(plan, 1..10)
@@ -423,6 +441,15 @@ mod tests {
         moves: Vec<Move>,
         write_buffer: NonZeroUsize,
     ) -> Result<(), TestCaseError> {
+        let locks = LOCKED.map(|commitment| PqLock {
+            format: pq::Format::V0,
+            scheme: pq::Scheme::BONSAI,
+            commitment: pq::Commitment::from_bytes(commitment),
+        });
+        let receiver = |owner: usize| match owner.checked_sub(P2PKH.len()) {
+            None => Receiver::Address(TransparentAddress::PublicKeyHash(P2PKH[owner])),
+            Some(nth) => Receiver::Pq(locks[nth]),
+        };
         // chain + naive UTXO set, built together
         let mut chain = MockChain::regtest()
             .genesis_with(|b| b.coinbase(|c| c.pay(&p2pkh(FAUCET), FAUCET_FUNDS)));
@@ -437,34 +464,44 @@ mod tests {
             spent.dedup();
             let inputs = faucet.1 + spent.iter().map(|&at| outputs[at].zats).sum::<u64>();
             let change = inputs - plan.pays.iter().map(|pay| pay.zats).sum::<u64>();
-            let mined = chain.mine(|b| {
-                b.tx(|t| {
-                    let t = t.spend(faucet.0.clone());
-                    let t = spent.iter().fold(t, |t, &at| t.spend(outputs[at].outpoint.clone()));
-                    let t = plan
-                        .pays
-                        .iter()
-                        .fold(t, |t, pay| t.pay(&p2pkh(OWNERS[pay.owner]), pay.zats));
-                    t.pay(&p2pkh(FAUCET), change)
-                })
-            });
-            let tx = (h(height), chain.tx(mined, 1).txid);
+            let outpoint = |at: &usize| outputs[*at].outpoint.clone();
+            let (from_addresses, from_locks): (Vec<usize>, Vec<usize>) =
+                spent.iter().partition(|&&at| outputs[at].owner < P2PKH.len());
+            let spends: Vec<OutPoint> =
+                [faucet.0.clone()].into_iter().chain(from_addresses.iter().map(outpoint)).collect();
+            let pq_spends: Vec<OutPoint> = from_locks.iter().map(outpoint).collect();
+            let (to_addresses, to_locks): (Vec<Pay>, Vec<Pay>) =
+                plan.pays.iter().partition(|pay| pay.owner < P2PKH.len());
+            let scripts: Vec<(Script, u64)> = to_addresses
+                .iter()
+                .map(|pay| (p2pkh(P2PKH[pay.owner]), pay.zats))
+                .chain([(p2pkh(FAUCET), change)])
+                .collect();
+            let pays: Vec<(&Script, u64)> = scripts.iter().map(|(to, zats)| (to, *zats)).collect();
+            let pq_pays: Vec<(PqLock, u64)> =
+                to_locks.iter().map(|pay| (locks[pay.owner - P2PKH.len()], pay.zats)).collect();
+            let (txid, raw) = raw_v7_transparent(&spends, &pays, &pq_spends, &pq_pays, 0);
+            let mined = chain.mine(|b| b.raw_tx(raw));
+            let tx = (h(height), txid);
             for &at in &spent {
                 outputs[at].spent = Some(tx);
             }
-            for (vout, pay) in (0u32..).zip(&plan.pays) {
+            // outpoint order (ZIP 273): legacy outputs, the faucet's change last, then the locks'
+            let in_outpoint_order =
+                to_addresses.iter().map(Some).chain([None]).chain(to_locks.iter().map(Some));
+            for (vout, pay) in (0u32..).zip(in_outpoint_order) {
                 let outpoint = chain.output(mined, 1, vout);
-                outputs.push(Output {
-                    owner: pay.owner,
-                    outpoint,
-                    zats: pay.zats,
-                    received: tx,
-                    spent: None,
-                });
+                match pay {
+                    None => faucet = (outpoint, change),
+                    Some(pay) => outputs.push(Output {
+                        owner: pay.owner,
+                        outpoint,
+                        zats: pay.zats,
+                        received: tx,
+                        spent: None,
+                    }),
+                }
             }
-            let change_vout =
-                u32::try_from(plan.pays.len()).expect("block_plans: pays << u32::MAX");
-            faucet = (chain.output(mined, 1, change_vout), change);
         }
         let blocks = chain.blocks(chain.tip());
         // naive answers once heights `0..=tip` are indexed
@@ -516,10 +553,10 @@ mod tests {
                     TestCaseError::fail(format!("move {at} {next:?}: {method}: {error}"))
                 }
             };
-            // every owner in one request, a repeat included: one batched spend lookup, each answer
-            // its own address's
-            let owners = [2usize, 0, 1, 0];
-            let addresses = owners.map(|owner| TransparentAddress::PublicKeyHash(OWNERS[owner]));
+            // every owner in one request, addresses + locks mixed, repeats included: one batched
+            // spend lookup, each answer its own receiver's
+            let owners = [2usize, 4, 0, 3, 1, 0, 4];
+            let addresses = owners.map(receiver);
             let utxos = reader.utxos_of(&addresses, h(0)).map_err(refused("utxos_of"))?;
             let balances = reader.balances(&addresses).map_err(refused("balances"))?;
             for (slot, ((owner, utxos), balance)) in

@@ -43,17 +43,18 @@ pub(super) fn pools(raw: &[i32]) -> Result<Pools, Status> {
         return Ok(Pools::default());
     }
 
-    let mut pools = Pools { sapling: false, orchard: false, ironwood: false, transparent: false };
+    let mut pools = Pools::NONE;
     for &value in raw {
         match PoolType::try_from(value) {
             Ok(PoolType::Transparent) => pools.transparent = true,
             Ok(PoolType::Sapling) => pools.sapling = true,
             Ok(PoolType::Orchard) => pools.orchard = true,
             Ok(PoolType::Ironwood) => pools.ironwood = true,
+            Ok(PoolType::PqTransparent) => pools.pq_transparent = true,
             Ok(PoolType::Invalid) | Err(_) => {
                 return Err(Status::invalid_argument(format!(
                     "poolTypes value {value} is not a pool \
-                     (TRANSPARENT=1, SAPLING=2, ORCHARD=3, IRONWOOD=4)"
+                     (TRANSPARENT=1, SAPLING=2, ORCHARD=3, IRONWOOD=4, PQ_TRANSPARENT=5)"
                 )))
             }
         }
@@ -80,7 +81,8 @@ mod tests {
 
     /// - `poolTypes` → pools served (pruning itself = compact-block's projection)
     /// - unknown refused
-    /// - Empty != all: wire pins it to the legacy shielded set (no transparent)
+    /// - Empty != all: wire pins it to the legacy shielded set (neither transparent pool)
+    /// - `PQ_TRANSPARENT` = its own pool (`pqVin` / `pqVout`), never implied by `TRANSPARENT`
     #[test]
     fn pool_types_name_the_pools_empty_means_shielded_only_and_unknown_is_refused() {
         let pools = |named: &[PoolType]| {
@@ -88,25 +90,32 @@ mod tests {
             super::pools(&raw).expect("known pools")
         };
 
-        for (raw, value) in [(vec![i32::from(PoolType::Invalid)], 0), (vec![2, 99, 3], 99)] {
+        for (raw, value) in [(vec![i32::from(PoolType::Invalid)], 0), (vec![2, 6, 3], 6)] {
             let refused = super::pools(&raw).expect_err("names no pool");
             let expected = format!(
                 "poolTypes value {value} is not a pool \
-                 (TRANSPARENT=1, SAPLING=2, ORCHARD=3, IRONWOOD=4)"
+                 (TRANSPARENT=1, SAPLING=2, ORCHARD=3, IRONWOOD=4, PQ_TRANSPARENT=5)"
             );
             let got = (refused.code(), refused.message());
             assert_eq!(got, (tonic::Code::InvalidArgument, expected.as_str()), "{raw:?}");
         }
 
-        let none = Pools { sapling: false, orchard: false, ironwood: false, transparent: false };
-        let every =
-            [PoolType::Transparent, PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood];
+        let none = Pools::NONE;
+        let shielded = Pools { sapling: true, orchard: true, ironwood: true, ..none };
+        let every = [
+            PoolType::Transparent,
+            PoolType::Sapling,
+            PoolType::Orchard,
+            PoolType::Ironwood,
+            PoolType::PqTransparent,
+        ];
         #[rustfmt::skip]
         let cases = [
-            ("none named = shielded only", vec![],                                     Pools { transparent: false, ..Pools::ALL }),
-            ("transparent alone",          vec![PoolType::Transparent],                Pools { transparent: true, ..none }),
+            ("none named = shielded only", vec![],                                      shielded),
+            ("transparent alone",          vec![PoolType::Transparent],                 Pools { transparent: true, ..none }),
+            ("post-quantum alone",         vec![PoolType::PqTransparent],               Pools { pq_transparent: true, ..none }),
             ("sapling + ironwood",         vec![PoolType::Sapling, PoolType::Ironwood], Pools { sapling: true, ironwood: true, ..none }),
-            ("all four",                   every.to_vec(),                             Pools::ALL),
+            ("all five",                   every.to_vec(),                              Pools::ALL),
         ];
         for (case, named, served) in cases {
             assert_eq!(pools(&named), served, "{case}");

@@ -16,6 +16,7 @@ zingod-primitives = { workspace = true }
 zingod-sync.workspace = true
 zingod-persistence.workspace = true
 zcash_protocol.workspace = true
+zcash_transparent.workspace = true
 
 [dev-dependencies]
 zingod-persistence = { workspace = true, features = ["testing"] }
@@ -23,6 +24,7 @@ zingod-source = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 zingod-sync = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
+const-hex.workspace = true
 
 [lints.rust]
 unreachable_pub = "warn"

@@ -13,16 +13,22 @@ const PROTOCOL_CHANGELOG: &str = "lightwallet-protocol/CHANGELOG.md";
 const DESCRIPTOR_SET: &str = "descriptor_set.bin";
 
 /// Service's compact-format types → `proto::compact_formats` (never generated twice)
-const COMPACT_FORMAT_TYPES: [&str; 6] = [
+const COMPACT_FORMAT_TYPES: [&str; 9] = [
     "ChainMetadata",
     "CompactBlock",
     "CompactTx",
+    "CompactTxIn",
+    "TxOut",
+    "CompactPqTxOut",
     "CompactSaplingSpend",
     "CompactSaplingOutput",
     "CompactOrchardAction",
 ];
 
-/// Newest released `## [vX.Y.Z]` heading (skips `[Unreleased]`)
+/// Newest released `## [vX.Y.Z]` heading
+///
+/// - `[Unreleased]` skipped (untagged upstream additions have no version: each states itself by
+///   its own `LightdInfo` flag, e.g. `pqCompactSupport`)
 fn vendored_protocol_version(changelog: &str) -> io::Result<String> {
     changelog
         .lines()
