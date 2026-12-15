@@ -1,6 +1,6 @@
 //! Testnet light-wallet index: built from empty to the live tip (past NU8), then held to zebra
 //!
-//! - zebra = stock 8.0.0-rc.1, restored at `NU8_TESTNET`, following testnet over the DNS seeders
+//! - zebra = stock 8.0.0, restored at `NU8_TESTNET`, following testnet over the DNS seeders
 //! - `index`: everything over JSON-RPC; at completion each index held to zebra + `zingod verify`
 //! - Throughout: every 5 s the durable tip's block + trees vs zebra; durable extents never shrink
 //! - Probe bodies = `checks` (shared with the mainnet profile)
@@ -85,7 +85,7 @@ async fn zingod_testnet_index_construction(run: SyncRunner) -> SyncOutcome {
     let topology = run.topology(|t| {
         t.set_ready_timeout(READY_WINDOW);
         let zebra = t.add_validator(
-            Validator::zebrad("8.0.0-rc.1")
+            Validator::zebrad("8.0.0")
                 .sync_budget(ZEBRA_SYNC_BUDGET)
                 .follow(NU8_TESTNET)
                 .disk(Disk::gib(CHAIN_DISK_GIB))

@@ -35,14 +35,22 @@ the `bytes::Bytes` fields.
 ## Layout
 
 ```text
-lightwallet-protocol/walletrpc/   upstream protos (contents: CHANGELOG.md), with local edits
+lightwallet-protocol/             upstream repository (git subtree), with local edits
+lightwallet-protocol/walletrpc/   its protos (contents: CHANGELOG.md)
 proto/compact_formats.proto       → symlink into lightwallet-protocol/
 proto/service.proto               → symlink into lightwallet-protocol/
 proto/zebra_indexer.proto         zebra's indexer.proto + GetBlockRange
 ```
 
-Vendored from upstream `main` at commit `04ebce1` (zcash/lightwallet-protocol#39): `v0.6.0`
-plus the `[Unreleased]` post-quantum transparent additions, which no tag holds yet.
+`lightwallet-protocol/` is a squashed `git subtree` of upstream at `v0.7.0`. To move it, from
+the repository root:
+
+```sh
+git subtree pull --prefix=packages/zingod-proto/lightwallet-protocol \
+    https://github.com/zcash/lightwallet-protocol.git <tag> --squash
+```
+
+The local edits below are commits on top, so a pull merges upstream under them.
 
 Local edits to upstream `service.proto`: `Ping` / `Duration` / `PingResponse`
 and `GetBlockNullifiers` removed (`StandardFee` moved below `GetAddressUtxosReplyList` with

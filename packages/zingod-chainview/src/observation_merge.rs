@@ -151,9 +151,11 @@ impl<S: ChainDataSource> ValidatorFollower<'_, S> {
             };
             match UnminedTxn::decode_as(txid, Bytes::from(raw)) {
                 Ok(fetched) => listed.push(sighted(entry, Some(fetched))),
+                // valid tx, wrong one: answering member (validator or peer) faulty or hostile (rare)
                 Err(DecodeMismatch::Served(served)) => {
                     warn!(%txid, %served, address, "Mempool transaction's bytes are another's");
                 }
+                // not a tx we can parse: corrupt answer, or a tx version this build predates (rare)
                 Err(DecodeMismatch::Malformed(cause)) => {
                     warn!(%txid, %cause, address, "Mempool transaction undecodable");
                 }

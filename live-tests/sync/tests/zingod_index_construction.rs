@@ -1,6 +1,6 @@
 //! Mainnet light-wallet index: built from empty to the live tip, then held to zebra
 //!
-//! - zebra = optimized fork (`elicbarbieri/zebra` `perf/indexer-block-range-v7`: v7.0.0 + lazy point
+//! - zebra = fork (`elicbarbieri/zebra` `perf/indexer-block-range-v8.0.0`: v8.0.0 + lazy point
 //!   decompression, stored-bytes `GetBlockRange`), restored at `NU7_MAINNET`, following mainnet
 //! - `index`: blocks over zebrad's indexer gRPC (`validator_client = "grpc"`), the rest over
 //!   JSON-RPC; at completion each index held to zebra + `zingod verify`
@@ -98,9 +98,9 @@ async fn zingod_index_construction(run: SyncRunner) -> SyncOutcome {
             dev!(
                 Validator::Zebrad,
                 git = "https://github.com/elicbarbieri/zebra.git",
-                rev = "542944a22850628bd1862911c597704aef4f5671",
+                rev = "4bbd7fa5ca942d8443996644f79b602b6d7339ac",
                 dockerfile = "docker/Dockerfile",
-                version = "7.0.0"
+                version = "8.0.0"
             )
             .sync_budget(ZEBRA_SYNC_BUDGET)
             .indexer()

@@ -166,7 +166,7 @@ fn display(hex: &str) -> BlockHash {
 
 #[cfg(test)]
 mod tests {
-    use zingod_source::testing::{all_at, h};
+    use zingod_source::testing::{all_at, h, rescheduled};
 
     use super::*;
 
@@ -203,8 +203,9 @@ mod tests {
         };
         let expect =
             |spacing, window, min_difficulty_gap| Rules { spacing, window, min_difficulty_gap };
-        let regtest_nu7 = Params::regtest(LocalNetwork { nu7: Some(h(10)), ..all_at(h(1)) });
-        let nu8 = LocalNetwork { nu7: Some(h(10)), nu8: Some(h(20)), ..all_at(h(1)) };
+        let nu7 = rescheduled(all_at(h(1)), NetworkUpgrade::Nu7, Some(h(10)));
+        let regtest_nu7 = Params::regtest(nu7);
+        let nu8 = rescheduled(nu7, NetworkUpgrade::Nu8, Some(h(20)));
         #[rustfmt::skip]
         let cases = [
             // (network, params,           height,    expect(spacing s, window, min-difficulty gap s))

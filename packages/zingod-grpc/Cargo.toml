@@ -28,8 +28,9 @@ zingod-index-transparent-address = { workspace = true }
 zingod-primitives = { workspace = true }
 # TreeState carries its trees as hex strings.
 const-hex.workspace = true
-# t-address string -> `TransparentAddress` -> its locking script
+# address string -> `zcash_keys` `Address` -> the index's `Receiver` (t-address: its locking script)
 zcash_address = { workspace = true }
+zcash_keys.workspace = true
 zcash_transparent.workspace = true
 zcash_script.workspace = true
 # `NetworkType`: `LightdInfo.chainName` (declared)
