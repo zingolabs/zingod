@@ -14,7 +14,7 @@ mod observation_merge;
 mod peer_mempool;
 mod peers;
 mod ports;
-mod submit;
+mod submit_tx;
 mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -38,7 +38,7 @@ pub use observation_merge::ObservationMerge;
 pub use peer_mempool::PeerMempool;
 pub use peers::PeerWatch;
 pub use ports::{PeerSource, UnspentOutputs};
-pub use submit::{SubmitPolicy, ValidatedTransaction};
+pub use submit_tx::{SubmitPolicy, ValidatedTransaction};
 pub use telemetry::{Alarm, Alarms, METRICS};
 pub use trusted_validators::{Agreement, TrustedValidatorMeta, TrustedValidatorSet};
 pub use view::{ChainView, ChainViewSubscriber};

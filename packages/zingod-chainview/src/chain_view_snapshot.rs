@@ -32,9 +32,20 @@ pub struct Unmined {
 }
 
 impl Unmined {
-    pub fn decode(raw: Bytes) -> Result<Self, DecodeError> {
+    /// No claimed txid to check the decode against: `submit_tx`'s own relay (a client's bytes,
+    /// first seen here) and test fixtures. Everywhere a validator or peer claims a txid first,
+    /// use [`Self::decode_as`] instead.
+    pub(crate) fn decode(raw: Bytes) -> Result<Self, DecodeError> {
         let tx = Arc::new(decode_transaction(&raw)?);
         Ok(Self { tx, raw })
+    }
+
+    /// `raw` claimed as `claimed`'s bytes (a validator's listing, a peer's advertisement):
+    /// decoded, then checked against that claim (never trust bytes under someone else's txid)
+    pub(crate) fn decode_as(claimed: TxId, raw: Bytes) -> Result<Self, DecodeMismatch> {
+        let unmined = Self::decode(raw).map_err(DecodeMismatch::Malformed)?;
+        let served = unmined.txid();
+        (served == claimed).then_some(unmined).ok_or(DecodeMismatch::Served(served))
     }
 
     pub fn tx(&self) -> &Transaction {
@@ -48,6 +59,15 @@ impl Unmined {
     pub fn txid(&self) -> TxId {
         self.tx.txid
     }
+}
+
+/// Why [`Unmined::decode_as`] refused `raw` (one variant per rejection)
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DecodeMismatch {
+    #[error("{0}")]
+    Malformed(DecodeError),
+    #[error("bytes are transaction {0}'s, not the one claimed")]
+    Served(TxId),
 }
 
 /// One unconfirmed transaction, as served

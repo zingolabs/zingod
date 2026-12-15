@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use futures::future::join_all;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -113,9 +112,11 @@ impl PeerMempool {
             return found;
         }
         match self.peers.transactions(ids.clone()).await {
-            Ok(raws) => found.extend(
-                ids.into_iter().zip(raws).filter_map(|(id, raw)| Some((id, decoded(raw?)))),
-            ),
+            Ok(raws) => found.extend(ids.into_iter().zip(raws).filter_map(|(id, raw)| {
+                let checked = Unmined::decode_as(id.txid, raw?)
+                    .map_err(|cause| Refused::Malformed(cause.to_string()));
+                Some((id, checked))
+            })),
             Err(cause) => debug!(%cause, "Quorum transactions unanswered"),
         }
         found
@@ -127,10 +128,6 @@ pub(crate) type Fetched = (PeerTxId, Result<Unmined, Refused>);
 
 /// One candidate with its fee, or why it is not admitted
 pub(crate) type Judged = (PeerTxId, Result<(Unmined, Zatoshis), Refused>);
-
-pub(crate) fn decoded(raw: Bytes) -> Result<Unmined, Refused> {
-    Unmined::decode(raw).map_err(|cause| Refused::Malformed(cause.to_string()))
-}
 
 /// Each candidate against `next`, `utxos` and `view`'s held transactions → it + its fee, or why
 /// not (`Refused::retried` = maybe a later round)

@@ -18,7 +18,7 @@ use crate::observation_merge::ObservationMerge;
 use crate::peer_mempool::PeerMempool;
 use crate::peers::PeerWatch;
 use crate::ports::{PeerSource, UnspentOutputs};
-use crate::submit::{self, SubmitPolicy, ValidatedTransaction};
+use crate::submit_tx::{self, SubmitPolicy, ValidatedTransaction};
 use crate::trusted_validators::TrustedValidatorMeta;
 
 /// One view over N validators: owns submission and the runnables feeding it
@@ -114,7 +114,7 @@ impl<S: ChainDataSource> ChainView<S> {
         &self,
         raw: Vec<u8>,
     ) -> Result<ValidatedTransaction, SubmitError> {
-        submit::validate(&self.core, &self.balancer, &self.schedule, raw).await
+        submit_tx::validate(&self.core, &self.balancer, &self.schedule, raw).await
     }
 
     /// Relay to the validators (+ peers) → txid on the first acceptance (relay outlives the answer)
@@ -124,7 +124,7 @@ impl<S: ChainDataSource> ChainView<S> {
         validated: ValidatedTransaction,
     ) -> Result<TxId, SubmitError> {
         let (core, balancer, peers) = (&self.core, &self.balancer, &self.peers);
-        submit::broadcast(core, balancer, peers, self.policy, &self.shutdown, validated).await
+        submit_tx::broadcast(core, balancer, peers, self.policy, &self.shutdown, validated).await
     }
 }
 

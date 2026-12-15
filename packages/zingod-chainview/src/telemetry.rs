@@ -13,7 +13,7 @@ use zingod_primitives::metric::Metric;
 use crate::alarm_thresholds::{END_OF_SERVICE_WARN, STALE_TIP_BLOCKS};
 use zingod_traffic::{Health, TrustedValidatorId};
 
-use crate::submit::Ended;
+use crate::submit_tx::Ended;
 use crate::trusted_validators::TrustedValidatorMeta;
 
 mod names {
