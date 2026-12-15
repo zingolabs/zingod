@@ -16,8 +16,8 @@ default: minor
 - ZIP 273 post-quantum transparent inputs and outputs are indexed: the UTXO set and fees count
   them, and the transparent-address index keeps what each post-quantum lock received in a new
   `pq_receives` map
-- the vendored lightwallet-protocol moves to upstream `main` at `04ebce1`
-  (zcash/lightwallet-protocol#39, after `v0.6.0`, not yet tagged), and Zingod serves all of it:
+- the vendored lightwallet-protocol moves to upstream `v0.7.0` (now a `git subtree`), and
+  Zingod serves all of it:
   - compact blocks and `GetMempoolTx` carry `CompactTx.pqVin` and `pqVout`, each output under
     its outpoint index. `GetBlock` always includes them; `GetBlockRange` and `GetMempoolTx`
     include them when `poolTypes` names the new `PQ_TRANSPARENT`, which `TRANSPARENT` does not
@@ -28,8 +28,8 @@ default: minor
     `pq`
   - `GetLightdInfo` sets `pqCompactSupport` when the compact-block index is enabled, and
     `pqTransparentSupport` when the transparent-address index is. `lightwalletProtocolVersion`
-    stays `v0.6.0`, the newest tagged release: check the two flags, not the version, for
-    post-quantum support
+    is `v0.7.0`, which every server on that release reports: check the two flags, not the
+    version, for post-quantum support
 - `GetAddressUtxos` and its stream with `maxEntries` read only as far as the last entry they
   return, so an address past the per-request row limit can be read in pages; before, the limit
   refused it whatever `maxEntries` said. An address listed twice in one request, however it is

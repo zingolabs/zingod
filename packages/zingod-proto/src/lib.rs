@@ -7,7 +7,7 @@ pub mod frame;
 pub mod proto;
 
 /// Newest lightwallet-protocol release the vendored protos hold
-/// (`LightdInfo.lightwalletProtocolVersion`), e.g. `v0.6.0`; unreleased additions carry no version
+/// (`LightdInfo.lightwalletProtocolVersion`), e.g. `v0.7.0`; unreleased additions carry no version
 pub const LIGHTWALLET_PROTOCOL_VERSION: &str = env!("LIGHTWALLET_PROTOCOL_VERSION");
 
 /// Encoded `FileDescriptorSet` of `service.proto` + `compact_formats.proto`, comments included
