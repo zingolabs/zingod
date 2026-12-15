@@ -4,10 +4,10 @@
 //! - PQ lookup address (`service.proto` `Address`) = ZIP 316 Revision 2 Unified Address whose
 //!   only receiver = one ZIP 273 post-quantum receiver (`scheme ‖ commitment`, format 0 implied)
 
-use zcash_address::unified::{self, Container as _, Encoding as _};
-use zcash_address::{ConversionError, TryFromAddress, ZcashAddress};
+use zcash_address::unified::{PqP2shReceiver, PqScheme};
+use zcash_address::{ConversionError, ZcashAddress};
+use zcash_keys::address as keys;
 use zcash_protocol::consensus::NetworkType;
-use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::bundle::pq;
 use zingod_index_transparent_address::Receiver;
 use zingod_primitives::types::PqLock;
@@ -49,14 +49,43 @@ pub(super) fn decode_receiver(
         return Err(AddressError::TooLong { chars });
     }
     let address = encoded.parse::<ZcashAddress>().map_err(AddressError::Unparseable)?;
-    match address.convert_if_network::<Keyed>(network) {
-        Ok(Keyed(receiver)) => Ok(receiver),
+    match address.convert_if_network::<keys::Address>(network) {
+        Ok(keys::Address::Transparent(address)) => Ok(Receiver::Address(address)),
+        Ok(keys::Address::Unified(address)) => {
+            pq_lookup_lock(&address).map(Receiver::Pq).ok_or(AddressError::NotPqLookup)
+        }
+        // TEX: valid address, a send-side restriction on a P2PKH the index keys as `t1…` (rare)
+        Ok(keys::Address::Tex(_)) => Err(AddressError::NotTransparent),
+        // other network's encoding: wallet pointed at the wrong server (common on testnet setups)
         Err(ConversionError::IncorrectNetwork { expected, actual }) => {
             Err(AddressError::ForeignNetwork { expected, actual })
         }
+        // Sprout / Sapling: valid address, no transparent receiver (client pasted a z-address)
         Err(ConversionError::Unsupported(_)) => Err(AddressError::NotTransparent),
-        Err(ConversionError::User(rejected)) => Err(rejected),
+        // shielded receiver bytes that name no key: `zcash_keys` `sapling` / `orchard` only (off = never)
+        Err(ConversionError::User(_)) => Err(AddressError::NotTransparent),
     }
+}
+
+/// Lock a PQ lookup address names: its only receiver = one post-quantum receiver
+///
+/// - shielded receiver = `unknown()` with its `zcash_keys` feature off, `has_*()` with it on
+fn pq_lookup_lock(address: &keys::UnifiedAddress) -> Option<PqLock> {
+    if address.has_orchard() {
+        return None;
+    }
+    if address.has_sapling() {
+        return None;
+    }
+    if !address.unknown().is_empty() {
+        return None;
+    }
+    let receiver = address.pq_p2sh()?;
+    Some(PqLock {
+        format: pq::Format::V0,
+        scheme: pq::Scheme::from_byte(receiver.scheme().to_u8()),
+        commitment: pq::Commitment::from_bytes(*receiver.commitment()),
+    })
 }
 
 /// Canonical PQ lookup address of a format 0 lock on `network`: lowercase, no metadata
@@ -66,55 +95,16 @@ pub(super) fn encode_pq_lookup_address(
     commitment: &pq::Commitment,
     network: NetworkType,
 ) -> String {
-    let scheme = unified::PqScheme::from_u8(scheme.to_byte());
-    let receiver = unified::PqP2shReceiver::from_parts(scheme, *commitment.as_bytes());
-    let items = vec![unified::Uitem::Data(unified::Receiver::PqP2sh(receiver))];
-    unified::Address::try_from_items(unified::Revision::R2, items)
-        .expect("one post-quantum receiver alone = a valid Revision 2 address")
-        .encode(&network)
-}
-
-/// What the index can key: P2PKH, P2SH, a PQ lookup address (TEX, shielded = unsupported)
-struct Keyed(Receiver);
-
-impl TryFromAddress for Keyed {
-    type Error = AddressError;
-
-    fn try_from_transparent_p2pkh(
-        _: NetworkType,
-        data: [u8; 20],
-    ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(Receiver::Address(TransparentAddress::PublicKeyHash(data))))
-    }
-
-    fn try_from_transparent_p2sh(
-        _: NetworkType,
-        data: [u8; 20],
-    ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(Receiver::Address(TransparentAddress::ScriptHash(data))))
-    }
-
-    /// - one post-quantum receiver alone ⇒ Revision 2, `tu` prefix (`zcash_address`: Revision 0
-    ///   requires an Orchard receiver beside it, `zu` refuses it)
-    fn try_from_unified(
-        _: NetworkType,
-        address: unified::Address,
-    ) -> Result<Self, ConversionError<Self::Error>> {
-        match address.items().as_slice() {
-            [unified::Receiver::PqP2sh(receiver)] => Ok(Self(Receiver::Pq(PqLock {
-                format: pq::Format::V0,
-                scheme: pq::Scheme::from_byte(receiver.scheme().to_u8()),
-                commitment: pq::Commitment::from_bytes(*receiver.commitment()),
-            }))),
-            _ => Err(ConversionError::User(AddressError::NotPqLookup)),
-        }
-    }
+    let scheme = PqScheme::from_u8(scheme.to_byte());
+    let receiver = PqP2shReceiver::from_parts(scheme, *commitment.as_bytes());
+    keys::Receiver::PqP2sh(receiver).to_zcash_address(network).encode()
 }
 
 #[cfg(test)]
 mod tests {
-    use zcash_address::unified::{MetadataItem, PqP2shReceiver, PqScheme, Revision, Uitem};
+    use zcash_address::unified::{self, Encoding as _, MetadataItem, Revision, Uitem};
     use zcash_address::ToAddress as _;
+    use zcash_transparent::address::TransparentAddress;
 
     use super::*;
 
@@ -214,6 +204,7 @@ mod tests {
             ("post-quantum + orchard", beside_orchard.encode(&main),                         AddressError::NotPqLookup),
             ("orchard only",           orchard_only.encode(&main),                           AddressError::NotPqLookup),
             ("sapling",                ZcashAddress::from_sapling(main, [0x00; 43]).encode(), AddressError::NotTransparent),
+            ("tex",                    ZcashAddress::from_tex(main, [0x11; 20]).encode(),    AddressError::NotTransparent),
             ("testnet's on mainnet",   foreign,                                              AddressError::ForeignNetwork { expected: main, actual: test }),
             ("not an address",         "tu1-not-an-address".to_owned(),                      AddressError::Unparseable(unparsed)),
             ("over 256 characters",    padded.clone(),                                       AddressError::TooLong { chars: padded.len() }),
