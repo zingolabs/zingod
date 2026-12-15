@@ -12,7 +12,8 @@ network = "testnet"
 #   JSON
 # - grpc = blocks over zebrad's indexer gRPC (GetBlock, GetBlockRange) as stored bytes, no hex
 #   or JSON; everything else over JSON-RPC. Needs each validator's indexer_address and a zebrad
-#   serving GetBlockRange: Zingod's zebra fork only (elicbarbieri/zebra perf/indexer-block-range)
+#   serving GetBlockRange: Zingod's zebra fork only
+#   (elicbarbieri/zebra perf/indexer-block-range-v8.0.0)
 # validator_client = "grpc"
 
 # Admin listener (/metrics, /livez, /readyz). Omit listen_address to disable.
