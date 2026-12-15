@@ -25,7 +25,7 @@ use zingod_traffic::TrustedValidatorId;
 
 use crate::admission::NextBlock;
 use crate::chain_view_core::ChainViewCore;
-use crate::chain_view_snapshot::Unmined;
+use crate::chain_view_snapshot::UnminedTxn;
 use crate::listings::LISTING_FRESH;
 use crate::observation_merge::{Reading, Sighted, TrustedValidatorReport};
 use crate::peer_mempool::judge;
@@ -206,7 +206,7 @@ struct Run {
     tip: BlockRef,
     peers: Vec<SocketAddr>,
     byzantine: Vec<bool>,
-    txs: Vec<Unmined>,
+    txs: Vec<UnminedTxn>,
     utxos: Ledger,
     start: Instant,
     clock: Duration,
@@ -439,7 +439,8 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
         round: None,
         held: BTreeMap::new(),
     };
-    let decoded = |(_, raw): (TxId, Vec<u8>)| Unmined::decode(Bytes::from(raw)).expect("decodes");
+    let decoded =
+        |(_, raw): (TxId, Vec<u8>)| UnminedTxn::decode(Bytes::from(raw)).expect("decodes");
     let txs = txs.into_iter().map(decoded).collect();
     let byzantine = case.peers.iter().map(|peer| peer.byzantine).collect();
     let start = Instant::now();

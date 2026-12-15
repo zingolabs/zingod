@@ -30,7 +30,7 @@ mod tests;
 
 pub use alarm_thresholds::STALE_TIP_BLOCKS;
 pub use chain_view_snapshot::{
-    ChainViewSnapshot, MempoolEntry, MempoolState, MempoolView, Projection, Unmined,
+    ChainViewSnapshot, MempoolEntry, MempoolState, MempoolView, Projection, UnminedTxn,
 };
 pub use error::SubmitError;
 pub use header_sync::{HeaderSync, OwnChain};

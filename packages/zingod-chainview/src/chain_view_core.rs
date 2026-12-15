@@ -17,13 +17,13 @@ use zingod_header_chain::HeaderChainSnapshot;
 use zingod_primitives::types::{Announced, BlockRef, FinalityDepth, PeerTxId};
 use zingod_traffic::{Health, TrustedValidatorId};
 
-use crate::chain_view_snapshot::{ChainViewSnapshot, Sighting, Unmined};
+use crate::chain_view_snapshot::{ChainViewSnapshot, Sighting, UnminedTxn};
 use crate::observation_merge::{Reading, Sighted, TrustedValidatorReport};
 use crate::telemetry;
 use crate::trusted_validators::TrustedValidatorMeta;
 
 /// One id the peer quorum admits, not yet admitted here (`raw` = its bytes when held already)
-pub(crate) type Candidate = (PeerTxId, Option<Unmined>);
+pub(crate) type Candidate = (PeerTxId, Option<UnminedTxn>);
 
 /// One merge's effect: `Settle` = alarms, drops, publish
 enum Change {
@@ -159,7 +159,7 @@ impl ChainViewCore {
     }
 
     /// Candidates that passed our checks (`admission.rs`), each still admitted by the quorum now
-    pub(crate) fn admit_by_quorum(&self, admitted: Vec<(PeerTxId, Unmined, Zatoshis)>) {
+    pub(crate) fn admit_by_quorum(&self, admitted: Vec<(PeerTxId, UnminedTxn, Zatoshis)>) {
         self.merge(|state| {
             let mut changed = false;
             for (id, transaction, fee) in admitted {
@@ -220,7 +220,7 @@ impl ChainViewCore {
     }
 
     /// Relayed by us → served before it propagates
-    pub(crate) fn mark_ours(&self, transaction: Unmined) {
+    pub(crate) fn mark_ours(&self, transaction: UnminedTxn) {
         self.merge(|state| {
             let txid = transaction.txid();
             match state.mempool.get_mut(&txid) {
