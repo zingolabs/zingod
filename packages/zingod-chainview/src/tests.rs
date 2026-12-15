@@ -738,6 +738,50 @@ async fn a_listing_handed_to_a_peer_quorum_keeps_its_sighting_when_the_validator
     cancel.cancel();
 }
 
+/// Trusted validator down from the start; seven peers in seven netgroups list `claimed`, but
+/// whoever answers the fetch serves a different, otherwise-valid transaction's bytes
+#[tokio::test(start_paused = true)]
+async fn a_peer_serving_another_transactions_bytes_for_a_listed_txid_is_never_admitted() {
+    let alice = p2pkh([0xaa; 20]);
+    let mut chain = MockChain::regtest();
+    let [funding_a, funding_b] = [10_000, 5_000].map(|zats| {
+        let block = chain.mine(|b| b.coinbase(|c| c.pay(&alice, zats)));
+        chain.output(block, 0, 0)
+    });
+    let tip = chain.mine_empty(2);
+    let validator = Arc::new(chain.validator(tip));
+    validator.down(true);
+    let (view, _balancer, cancel) = view_merging_polls(&[validator], &["a:8232"], None);
+    let seven: Vec<SocketAddr> = (1..=7).map(peer).collect();
+    let peers = Arc::new(MockPeers::new(seven.clone(), []));
+    let view = view.with_peers(peers.clone());
+    view.set_chain(Some(HeaderChainSnapshot::of(&chain, tip)));
+    tokio::spawn(
+        view.peer_mempool(Arc::new(chain.ledger(tip))).expect("peers").run(cancel.clone()),
+    );
+    let (claimed, _) = raw_transparent(&[funding_a], &[(&alice, 9_000)]);
+    let (_, served_raw) = raw_transparent(&[funding_b], &[(&alice, 4_000)]);
+    // A peer lists `claimed`'s txid but answers the fetch with a different transaction's bytes.
+    peers.hold(peer_tx_id(claimed), Bytes::from(served_raw));
+    seven.iter().for_each(|peer| peers.list(*peer, vec![peer_tx_id(claimed)]));
+    let reader = view.subscriber();
+    let served = || -> Vec<TxId> {
+        let view = reader.current();
+        let mut served: Vec<_> =
+            view.mempool().expect("a quorum reads").entries().map(|e| e.txid()).collect();
+        served.sort();
+        served
+    };
+
+    tokio::time::sleep(PEER_MEMPOOL_POLL).await;
+    tokio::time::sleep(PEER_MEMPOOL_POLL * 2).await;
+
+    assert_eq!(served(), [], "mismatched bytes never served under the txid they were claimed as");
+    let fetches = peers.fetched().into_iter().filter(|fetched| fetched.txid == claimed).count();
+    assert_eq!(fetches, 1, "refused once, never re-fetched while the quorum still lists it");
+    cancel.cancel();
+}
+
 /// Trusted validator down from the start; seven peers in seven netgroups list `parent`, `child`
 /// (spends `parent`'s output) and `bad` (pays 6,000 of 5,000)
 #[tokio::test(start_paused = true)]
