@@ -46,6 +46,8 @@ TODO: REMOVE (served only while wallets call it); `GetTaddressTxids` marked
 `option deprecated = true` and kept — see
 [the book](../../book/src/wallets/methods.md#deprecated-and-unsupported).
 
+Local edit to upstream `README.md`: the server list names Zingod in place of Zaino.
+
 ## Generation
 
 `build.rs` generates the bindings into `OUT_DIR` on every build, so building

@@ -42,7 +42,7 @@ $ tree .
 ## Current implementations
 ### Servers
 - [Lightwalletd (Go)](https://github.com/zcash/lightwalletd/)
-- [Zaino (Rust)](https://github.com/zingolabs/zaino)
+- [Zingod (Rust)](https://github.com/zingolabs/zingod)
 ### Clients
 #### CLI and Dev Tooling
 - [Zingo Lib CLI (Rust)](https://github.com/zingolabs/zingolib/)
