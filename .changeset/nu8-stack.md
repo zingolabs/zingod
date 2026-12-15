@@ -2,9 +2,10 @@
 default: minor
 ---
 
-# zingod: NU8 pre-release stack; v7 transactions (ZIP 248) indexed
+# zingod: NU8 release stack; v7 transactions (ZIP 248) indexed
 
-- NU8 (ZIP 280, branch id `42e13092`) is read from a validator's schedule like any upgrade:
+- NU8 (ZIP 280, branch id `42e13092`) activates at 3,685,000 on mainnet and 4,726,000 on
+  testnet (compiled in; a regtest validator's schedule lists it like any upgrade):
   `GetLightdInfo` names it and serves its branch id, and a v5+ transaction signed for it is
   admitted from its activation
 - v7 transactions decode into every index: transparent inputs and outputs, Sapling, Orchard
@@ -50,9 +51,9 @@ default: minor
   answers `INTERNAL` for one
 - zingod-persistence: a manifest slot is 32 KiB per map table, 64 KiB at least, so an index of
   three maps fits at the default fanout; one- and two-map indexes keep their files
-- dependencies: librustzcash NU8 pre-releases (`zcash_primitives` 0.32, `zcash_protocol` 0.12,
-  `zcash_transparent` 0.13) from the lazy-decompression fork, `orchard` 0.17 and
-  `sapling-crypto` 0.10 pre-releases and `incrementalmerkletree` 0.9.2 from crates.io,
-  zebra-network 20 / zebra-chain 19 from the zebra fork (8.0.0-rc.1)
+- dependencies: librustzcash NU8 releases (`zcash_primitives` 0.32, `zcash_protocol` 0.12,
+  `zcash_transparent` 0.13) from the lazy-decompression fork, `orchard` 0.17,
+  `sapling-crypto` 0.10 and `incrementalmerkletree` 0.9.2 from crates.io,
+  zebra-network 21 / zebra-chain 20 from the zebra fork (8.0.0)
 - zingod-peers: a peer answering a transaction request with a different transaction no longer
   ends the request at once; it stays unanswered until the request timeout (zebra-network 18)

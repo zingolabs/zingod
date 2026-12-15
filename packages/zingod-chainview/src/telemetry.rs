@@ -114,7 +114,8 @@ mod tests {
     use zingod_primitives::types::BlockRef;
     use zingod_source::{BlockchainInfo, EndOfService, NodeRelease};
 
-    use zingod_source::testing::{all_at, h};
+    use zcash_protocol::consensus::NetworkUpgrade;
+    use zingod_source::testing::{all_at, h, rescheduled};
 
     use super::*;
     use crate::TrustedValidatorSet;
@@ -153,8 +154,8 @@ mod tests {
         const TIP: u32 = 10;
         let halts = |height: u32| EndOfService::At { height: h(height) };
         let pre_nu7 = all_at(h(1));
-        let nu7 = LocalNetwork { nu7: Some(h(1)), ..pre_nu7 };
-        let nu7_halfway = LocalNetwork { nu7: Some(h(TIP + 4_032 + 1)), ..pre_nu7 };
+        let nu7 = rescheduled(pre_nu7, NetworkUpgrade::Nu7, Some(h(1)));
+        let nu7_halfway = rescheduled(pre_nu7, NetworkUpgrade::Nu7, Some(h(TIP + 4_032 + 1)));
         #[rustfmt::skip]
         let cases: [(&str, LocalNetwork, EndOfService, &[usize]); 8] = [
             // case,                           schedule,    release halts,                  ending

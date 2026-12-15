@@ -42,14 +42,17 @@ publish = false
 # Librustzcash
 incrementalmerkletree = "0.9.2"
 # runtime-precomputation = weighted-table MerkleCRH (tree-state hashing), off by default
-orchard = { version = "=0.17.0-pre.0", default-features = false, features = ["multicore", "runtime-precomputation"] }
-sapling-crypto = "=0.10.0-pre.0"
-zcash_address = "=0.15.0-pre.1"
-zcash_encoding = "=0.6.0-pre.0"
-zcash_protocol = { version = "=0.12.0-pre.1", features = ["local-consensus"] }
-zcash_primitives = "=0.32.0-pre.1"
-zcash_script = { version = "=0.7.0-pre.0", default-features = false }
-zcash_transparent = "=0.13.0-pre.1"
+orchard = { version = "0.17.0", default-features = false, features = ["multicore", "runtime-precomputation"] }
+sapling-crypto = "0.10.0"
+zcash_address = "0.15.0"
+zcash_encoding = "0.6.0"
+# `sapling` / `orchard` off: shielded receiver bytes never read as keys (on: one that names no key
+# fails the whole parse, so `NotPqLookup` and `NotTransparent` stop telling the cases apart)
+zcash_keys = { version = "0.18.0", default-features = false }
+zcash_protocol = { version = "0.12.0", features = ["local-consensus"] }
+zcash_primitives = "0.32.0"
+zcash_script = { version = "0.7.0", default-features = false }
+zcash_transparent = "0.13.0"
 
 # Runtime
 tokio = "1.38"
@@ -115,10 +118,10 @@ zingod-traffic = { path = "packages/zingod-traffic", version = "1.2.0" }
 zingod-chainview = { path = "packages/zingod-chainview", version = "1.2.0" }
 zingod-grpc-snapshot = { path = "packages/zingod-grpc-snapshot", version = "1.2.0" }
 zingod-grpc = { path = "packages/zingod-grpc", version = "1.2.0" }
-# p2p layer (zingod-peers): zebra fork `lazy-network-nu8-rc1` (8.0.0-rc.1), on the librustzcash rev patched below
-zebra-chain = { git = "https://github.com/elicbarbieri/zebra.git", rev = "2a87ba96359898f14b12e65fe4b1db57a9e9341b", version = "19.0.0" }
-zebra-network = { git = "https://github.com/elicbarbieri/zebra.git", rev = "2a87ba96359898f14b12e65fe4b1db57a9e9341b", version = "20.0.0" }
-zebra-test = { git = "https://github.com/elicbarbieri/zebra.git", rev = "2a87ba96359898f14b12e65fe4b1db57a9e9341b", version = "6.2.0" }
+# p2p layer (zingod-peers): zebra fork `lazy-network-v8.0.0` (8.0.0), on the librustzcash rev patched below
+zebra-chain = { git = "https://github.com/elicbarbieri/zebra.git", rev = "a7cf40f2ce8b23189c0a3d1f4da7ba28e2246f90", version = "20.0.0" }
+zebra-network = { git = "https://github.com/elicbarbieri/zebra.git", rev = "a7cf40f2ce8b23189c0a3d1f4da7ba28e2246f90", version = "21.0.0" }
+zebra-test = { git = "https://github.com/elicbarbieri/zebra.git", rev = "a7cf40f2ce8b23189c0a3d1f4da7ba28e2246f90", version = "6.2.0" }
 # Height → gRPC-framed compact block, served as contiguous mmap spans
 zingod-index-compact-block = { path = "packages/zingod-index-compact-block", version = "1.2.0" }
 # Block hash <-> height: the locator every by-hash request resolves through.
@@ -154,20 +157,21 @@ debug = true
 [profile.test.package."*"]
 opt-level = 3
 
-# Lazy point decompression (`CompressedTransaction`: block decode w/o curve arithmetic) on the NU8 pre-releases
-# - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v8-pre1, one rev graph-wide
+# Lazy point decompression (`CompressedTransaction`: block decode w/o curve arithmetic) on the NU8 releases
+# - librustzcash = elicbarbieri/librustzcash pr/lazy-point-decompression-v9, one rev graph-wide
 #   (this patch also sets the zebra fork's: one version of every type crossing between them)
 # - rev = `TransactionBytes::check_v7_encoded_rules` (ZIP 248 rules w/o curve arithmetic)
 # - drop once `CompressedTransaction` ships in a zcash_primitives release
 [patch.crates-io]
-zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
-f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "1ebf188236b7c52e678b5b2280c37d28c3feba79" }
+zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_keys = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
+f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "5e1a6bba72146c40976dd464525125a4338e3e7a" }
 
 # Release codegen a profiler can attribute to source lines (`release` stays lean)
 # - Frame pointers = other half, no Cargo key for them: pass

@@ -6,7 +6,7 @@ use zingod_primitives::sha256d;
 use zingod_primitives::types::TransparentLock;
 
 use super::*;
-use crate::testing::{commitment, nullifier, p2pkh};
+use crate::testing::{commitment, nullifier, p2pkh, rescheduled};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -103,9 +103,12 @@ fn siblings_are_distinct_and_a_tie_keeps_the_first_mined() {
 /// M2 default time = parent + target spacing (150 s pre-Blossom, 75 s, 25 s from NU7)
 #[test]
 fn each_child_is_one_target_spacing_after_its_parent() {
-    let early = Some(h(1));
-    let upgrades =
-        LocalNetwork { overwinter: early, sapling: early, nu7: Some(h(5)), ..all_at(h(3)) };
+    let upgrades = LocalNetwork::from_activation_heights(|upgrade| match upgrade {
+        NetworkUpgrade::Overwinter | NetworkUpgrade::Sapling => Some(h(1)),
+        NetworkUpgrade::Nu7 => Some(h(5)),
+        NetworkUpgrade::Nu8 => None,
+        _ => Some(h(3)),
+    });
     let mut chain = MockChain::regtest().upgrades(upgrades);
 
     let six = chain.mine_empty(6);
@@ -371,7 +374,7 @@ fn the_ledger_refuses_what_no_real_chain_holds() {
         },
         Refusal {
             case: "Ironwood action, NU6.3 never",
-            upgrades: LocalNetwork { nu6_3: None, ..all },
+            upgrades: rescheduled(all, NetworkUpgrade::Nu6_3, None),
             before: nothing_before,
             attempt: |chain, _| chain.try_mine(|b| b.tx(|t| t.ironwood_action(1, 1))),
             refused: |_| Refused::Inactive(NetworkUpgrade::Nu6_3),

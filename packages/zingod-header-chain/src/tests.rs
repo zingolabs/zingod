@@ -3,12 +3,11 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use zcash_protocol::consensus::BlockHeight;
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters as _};
 use zcash_protocol::BlockHash;
 use zingod_primitives::protocol::{median_time_past, MEDIAN_TIME_SPAN};
 use zingod_primitives::types::{BlockRef, FinalityDepth, HeaderError};
-use zingod_source::testing::{h, MockChain};
+use zingod_source::testing::{h, rescheduled, MockChain};
 
 use crate::params::AVERAGING_WINDOW;
 use crate::rules::{alone, equihash_valid, expected_bits, header_work, in_context};
@@ -363,8 +362,11 @@ fn a_real_mainnet_header_with_one_field_edited_is_refused_by_that_fields_rule() 
 #[test]
 fn testnet_from_nu7_averages_nbits_over_102_blocks() {
     let testnet = Params::testnet();
-    let pre_nu7 = Params { schedule: LocalNetwork { nu7: None, ..testnet.schedule }, ..testnet };
-    let at = testnet.schedule.nu7.expect("testnet schedules NU7") + 50;
+    let nu7 =
+        testnet.schedule.activation_height(NetworkUpgrade::Nu7).expect("testnet schedules NU7");
+    let pre_nu7 =
+        Params { schedule: rescheduled(testnet.schedule, NetworkUpgrade::Nu7, None), ..testnet };
+    let at = nu7 + 50;
     // CONTEXT ancestors 25 s apart: the newest 40 at 0x1c7fffff, older ones easier at 0x1d00ffff
     let ancestors: Vec<Ancestor> = (0..u32::try_from(CONTEXT).expect("CONTEXT = 113 blocks"))
         .map(|back| Ancestor {
@@ -394,7 +396,8 @@ fn testnet_from_nu7_averages_nbits_over_102_blocks() {
 #[test]
 fn testnet_minimum_difficulty_needs_a_gap_over_450_s_after_blossom_and_after_nu7() {
     let testnet = Params::testnet();
-    let nu7 = testnet.schedule.nu7.expect("testnet schedules NU7");
+    let nu7 =
+        testnet.schedule.activation_height(NetworkUpgrade::Nu7).expect("testnet schedules NU7");
     let after_blossom = height(4_000_000);
     let ancestors: Vec<Ancestor> = (0..u32::try_from(CONTEXT).expect("CONTEXT = 113 blocks"))
         .map(|back| Ancestor { bits: 0x1c7f_ffff, time: 1_800_000_000 - 25 * back })

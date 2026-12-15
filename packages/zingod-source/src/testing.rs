@@ -25,7 +25,7 @@ pub use chain::{Branch, MockChain, Schedule, Work};
 pub use ledger::{Ledger, Refused, Unmined};
 pub use mint::{commitment, nullifier};
 pub use raw_tx::{raw_transaction, raw_transparent, raw_v5, raw_v7_transparent};
-pub use upgrades::all_at;
+pub use upgrades::{all_at, rescheduled};
 pub use validator::{Lie, MockValidator};
 
 /// `BlockHeight` from a literal (`chain.fork(h(9))`)

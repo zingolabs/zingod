@@ -221,6 +221,7 @@ pub(crate) fn parse_peer_info(value: Value) -> Result<Vec<PeerInfo>, ParseError>
 mod tests {
     use super::*;
     use serde_json::json;
+    use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 
     /// Reads differently forwards and backwards (a mirrored decode cannot pass by coincidence)
     const ASYMMETRIC_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddee01";
@@ -341,7 +342,8 @@ mod tests {
             "protocol order (NU8 by its ZIP 280 branch id), NU9 (unknown to this build) skipped"
         );
         let schedule = parsed.schedule().expect("ordered, Sapling listed");
-        assert_eq!(schedule.nu8, Some(height(4_000_000)), "the schedule Zingod serves on");
+        let nu8 = schedule.activation_height(NetworkUpgrade::Nu8);
+        assert_eq!(nu8, Some(height(4_000_000)), "the schedule Zingod serves on");
     }
 
     #[test]

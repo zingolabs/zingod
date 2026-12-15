@@ -111,7 +111,6 @@ mod tests {
 
     use super::*;
     use zcash_protocol::consensus::BlockHeight;
-    use zcash_protocol::local_consensus::LocalNetwork;
     use zingod_chainview::{ChainViewSnapshot, TrustedValidatorSet};
     use zingod_grpc_snapshot::GrpcSnapshots;
     use zingod_header_chain::HeaderChainSnapshot;
@@ -127,7 +126,7 @@ mod tests {
     }
 
     /// Mainnet's compiled schedule at the served height: NU6.2 from 3,364,600, NU6.3 from
-    /// 3,428,143, NU7 from 3,543,405
+    /// 3,428,143, NU7 from 3,543,405, NU8 (ZIP 280) from 3,685,000
     #[test]
     fn lightd_info_takes_branch_and_next_upgrade_from_the_schedule_at_the_served_height() {
         let at = BlockHeight::from;
@@ -138,14 +137,12 @@ mod tests {
             taddr_support: true,
             chain_name: "main".to_owned(),
             sapling_activation_height: 419_200,
-            estimated_height: 3_600_000,
+            estimated_height: 3_700_000,
             lightwallet_protocol_version: zingod_proto::LIGHTWALLET_PROTOCOL_VERSION.to_owned(),
             pq_transparent_support: true,
             pq_compact_support: true,
             ..Default::default()
         };
-        // mainnet schedules no NU8 yet (ZIP 280): one scheduled as a validator would list it
-        let with_nu8 = LocalNetwork { nu8: Some(at(3_590_000)), ..schedule };
         #[rustfmt::skip]
         let cases = [
             ("NU6.2 in force, NU6.3 next", schedule, 3_400_000, LightdInfo {
@@ -162,31 +159,33 @@ mod tests {
                 upgrade_height: 3_543_405,
                 ..base.clone()
             }),
-            ("NU7 in force, nothing next", schedule, 3_543_405, LightdInfo {
+            ("NU7's first block, NU8 next", schedule, 3_543_405, LightdInfo {
                 consensus_branch_id: branch(BranchId::Nu7),
                 block_height: 3_543_405,
-                ..base.clone()
-            }),
-            ("NU7 in force, NU8 next", with_nu8, 3_589_999, LightdInfo {
-                consensus_branch_id: branch(BranchId::Nu7),
-                block_height: 3_589_999,
                 upgrade_name: "Nu8".to_owned(),
-                upgrade_height: 3_590_000,
+                upgrade_height: 3_685_000,
                 ..base.clone()
             }),
-            ("NU8 in force, nothing next", with_nu8, 3_590_000, LightdInfo {
+            ("NU7's last block, NU8 next", schedule, 3_684_999, LightdInfo {
+                consensus_branch_id: branch(BranchId::Nu7),
+                block_height: 3_684_999,
+                upgrade_name: "Nu8".to_owned(),
+                upgrade_height: 3_685_000,
+                ..base.clone()
+            }),
+            ("NU8 in force, nothing next", schedule, 3_685_000, LightdInfo {
                 consensus_branch_id: "42e13092".to_owned(),
-                block_height: 3_590_000,
+                block_height: 3_685_000,
                 ..base.clone()
             }),
         ];
         for (case, schedule, served, expected) in cases {
-            let lightd = Lightd { served: at(served), best: at(3_600_000), schedule };
+            let lightd = Lightd { served: at(served), best: at(3_700_000), schedule };
 
             let indexes = [IndexKind::CompactBlock, IndexKind::TransparentAddress];
             let info = lightd_info_message(lightd, NetworkType::Main, "1.0.0-test", &indexes);
 
-            assert_eq!(info, expected, "{case}: served {served}, best 3,600,000");
+            assert_eq!(info, expected, "{case}: served {served}, best 3,700,000");
         }
     }
 
