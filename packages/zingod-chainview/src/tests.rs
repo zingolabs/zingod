@@ -34,7 +34,7 @@ use crate::mock_peers::MockPeers;
 use crate::peer_mempool::PEER_MEMPOOL_POLL;
 use crate::{
     Agreement, Alarm, ChainView, MempoolEntry, Projection, SubmitError, SubmitPolicy,
-    TrustedValidatorSet, Unmined,
+    TrustedValidatorSet, UnminedTxn,
 };
 
 const DEPTH: u32 = 10;
@@ -163,7 +163,7 @@ async fn the_mempool_opens_once_a_polled_validator_holds_the_verified_best_each_
     assert!(unpolled.mempool().is_none(), "verified, no holder polled: no mempool");
     assert_eq!(polled.held_by(), TrustedValidatorSet::at([0]), "polled at the best: its holder");
     let entry = |raw: &[u8], fee| MempoolEntry {
-        transaction: Unmined::decode(Bytes::from(raw.to_vec())).expect("decodes"),
+        transaction: UnminedTxn::decode(Bytes::from(raw.to_vec())).expect("decodes"),
         fee: Some(zats(fee)),
         projection: Projection::default(),
     };
@@ -429,7 +429,7 @@ async fn a_checked_send_answers_at_once_is_served_unpriced_and_is_relayed_to_one
     assert_eq!(waited, Duration::ZERO, "answered on the check, not after the {SLOW_RELAY:?} relay");
     assert_eq!(calls("checkadmission"), 1, "one holder checked it");
     let unpriced = MempoolEntry {
-        transaction: Unmined::decode(Bytes::from(sent)).expect("decodes"),
+        transaction: UnminedTxn::decode(Bytes::from(sent)).expect("decodes"),
         fee: None,
         projection: Projection::default(),
     };

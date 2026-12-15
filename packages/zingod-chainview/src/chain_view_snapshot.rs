@@ -2,7 +2,7 @@
 //!
 //! - `imbl` collections (republish per merge = `O(1)` clone, structural sharing)
 //! - reader: one `ArcSwap` load per request or stream (a mid-stream merge never splices two views)
-//! - mempool transactions decoded once, at ingest ([`Unmined`]); wire encoding = the adapter's
+//! - mempool transactions decoded once, at ingest ([`UnminedTxn`]); wire encoding = the adapter's
 //!   (`zingod-proto` never reaches here)
 
 use std::net::SocketAddr;
@@ -26,12 +26,12 @@ use crate::trusted_validators::{Agreement, TrustedValidatorMeta, TrustedValidato
 
 /// One unconfirmed transaction's bytes with their decode (held ⇒ decodable, decoded once)
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unmined {
+pub struct UnminedTxn {
     tx: Arc<Transaction>,
     raw: Bytes,
 }
 
-impl Unmined {
+impl UnminedTxn {
     /// No claimed txid to check the decode against: `submit_tx`'s own relay (a client's bytes,
     /// first seen here) and test fixtures. Everywhere a validator or peer claims a txid first,
     /// use [`Self::decode_as`] instead.
@@ -61,7 +61,7 @@ impl Unmined {
     }
 }
 
-/// Why [`Unmined::decode_as`] refused `raw` (one variant per rejection)
+/// Why [`UnminedTxn::decode_as`] refused `raw` (one variant per rejection)
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DecodeMismatch {
     #[error("{0}")]
@@ -76,7 +76,7 @@ pub(crate) enum DecodeMismatch {
 /// - `fee: None` = our own broadcast, not yet listed or admitted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolEntry {
-    pub transaction: Unmined,
+    pub transaction: UnminedTxn,
     pub fee: Option<Zatoshis>,
     pub projection: Projection,
 }
@@ -157,25 +157,25 @@ pub(crate) struct Sighting {
     trusted: TrustedValidatorSet,
     quorum: bool,
     ours: bool,
-    transaction: Unmined,
+    transaction: UnminedTxn,
     fee: Option<Zatoshis>,
     projection: Projection,
 }
 
 impl Sighting {
     /// Listed (trusted or quorum) with its fee
-    pub(crate) fn priced(transaction: Unmined, fee: Zatoshis) -> Self {
+    pub(crate) fn priced(transaction: UnminedTxn, fee: Zatoshis) -> Self {
         let (trusted, projection) = (TrustedValidatorSet::default(), Projection::default());
         Self { trusted, quorum: false, ours: false, transaction, fee: Some(fee), projection }
     }
 
     /// Relayed by us, before any listing prices it
-    pub(crate) fn relayed(transaction: Unmined) -> Self {
+    pub(crate) fn relayed(transaction: UnminedTxn) -> Self {
         let (trusted, projection) = (TrustedValidatorSet::default(), Projection::default());
         Self { trusted, quorum: false, ours: true, transaction, fee: None, projection }
     }
 
-    pub(crate) fn transaction(&self) -> &Unmined {
+    pub(crate) fn transaction(&self) -> &UnminedTxn {
         &self.transaction
     }
 
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn a_sightings_render_is_shared_by_every_snapshot_until_its_first_listed_fee() {
         let (_, raw) = zingod_source::testing::raw_transaction(1, 0);
-        let transaction = Unmined::decode(Bytes::from(raw)).expect("decodes");
+        let transaction = UnminedTxn::decode(Bytes::from(raw)).expect("decodes");
         let mut sighting = Sighting::relayed(transaction);
         let published = sighting.clone();
         let render = |sighting: &Sighting, text: &'static str| {

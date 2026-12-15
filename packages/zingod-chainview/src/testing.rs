@@ -12,7 +12,7 @@ use zingod_primitives::types::{BlockRef, FinalityDepth};
 use zingod_source::BlockchainInfo;
 use zingod_traffic::{Health, TrustedValidatorId};
 
-use crate::chain_view_snapshot::{Sighting, Unmined};
+use crate::chain_view_snapshot::{Sighting, UnminedTxn};
 use crate::{ChainViewSnapshot, TrustedValidatorMeta, TrustedValidatorSet};
 
 impl ChainViewSnapshot {
@@ -46,7 +46,8 @@ impl ChainViewSnapshot {
             }
         }
         for raw in ours {
-            let transaction = Unmined::decode(raw.clone()).expect("ours: a decodable transaction");
+            let transaction =
+                UnminedTxn::decode(raw.clone()).expect("ours: a decodable transaction");
             view.mempool.insert(transaction.txid(), Sighting::relayed(transaction));
         }
         view

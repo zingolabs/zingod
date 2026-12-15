@@ -25,7 +25,7 @@ use zingod_source::{
 use zingod_traffic::{Health, MemberId, Observation, TrafficBalancer, TrustedValidatorId};
 
 use crate::chain_view_core::ChainViewCore;
-use crate::chain_view_snapshot::{DecodeMismatch, Unmined};
+use crate::chain_view_snapshot::{DecodeMismatch, UnminedTxn};
 
 /// Merges every trusted validator's observations into the view (spawn [`run`](Self::run))
 pub struct ObservationMerge<S> {
@@ -58,7 +58,7 @@ impl<S: ChainDataSource> ObservationMerge<S> {
 #[derive(Debug, Clone)]
 pub(crate) struct Sighted {
     pub(crate) txid: TxId,
-    pub(crate) fetched: Option<Unmined>,
+    pub(crate) fetched: Option<UnminedTxn>,
     pub(crate) fee: Zatoshis,
 }
 
@@ -149,7 +149,7 @@ impl<S: ChainDataSource> ValidatorFollower<'_, S> {
                     continue;
                 }
             };
-            match Unmined::decode_as(txid, Bytes::from(raw)) {
+            match UnminedTxn::decode_as(txid, Bytes::from(raw)) {
                 Ok(fetched) => listed.push(sighted(entry, Some(fetched))),
                 Err(DecodeMismatch::Served(served)) => {
                     warn!(%txid, %served, address, "Mempool transaction's bytes are another's");

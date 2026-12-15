@@ -19,7 +19,7 @@ use zingod_traffic::TrafficBalancer;
 use super::policy::{Ended, Entry, Job, Pushed, Seen, Step, SubmitPolicy};
 use crate::admission::{valid_in, NextBlock};
 use crate::chain_view_core::ChainViewCore;
-use crate::chain_view_snapshot::{ChainViewSnapshot, Unmined};
+use crate::chain_view_snapshot::{ChainViewSnapshot, UnminedTxn};
 use crate::error::SubmitError;
 use crate::ports::PeerSource;
 use crate::telemetry;
@@ -29,7 +29,7 @@ use crate::telemetry;
 /// - `admitted` = a holder's `checkadmission` said yes (`false` = none could judge it)
 #[derive(Debug)]
 pub struct ValidatedTransaction {
-    transaction: Unmined,
+    transaction: UnminedTxn,
     admitted: bool,
 }
 
@@ -41,7 +41,7 @@ pub(crate) async fn validate<S: ChainDataSource>(
     schedule: &LocalNetwork,
     raw: Vec<u8>,
 ) -> Result<ValidatedTransaction, SubmitError> {
-    let transaction = Unmined::decode(Bytes::from(raw)).map_err(|malformed| {
+    let transaction = UnminedTxn::decode(Bytes::from(raw)).map_err(|malformed| {
         SubmitError::Rejected(SendRawTransactionError::Malformed(malformed.to_string()))
     })?;
     precheck(&core.current(), schedule, transaction.tx()).map_err(SubmitError::Rejected)?;
@@ -146,7 +146,7 @@ struct Submission<S> {
     core: Arc<ChainViewCore>,
     balancer: TrafficBalancer<S>,
     peers: Option<Arc<dyn PeerSource>>,
-    transaction: Unmined,
+    transaction: UnminedTxn,
 }
 
 impl<S: ChainDataSource> Submission<S> {

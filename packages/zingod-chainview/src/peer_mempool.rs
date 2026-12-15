@@ -25,7 +25,7 @@ use zingod_primitives::types::PeerTxId;
 
 use crate::admission::{admissible, NextBlock, Refused};
 use crate::chain_view_core::{Candidate, ChainViewCore};
-use crate::chain_view_snapshot::{ChainViewSnapshot, Unmined};
+use crate::chain_view_snapshot::{ChainViewSnapshot, UnminedTxn};
 use crate::ports::{PeerSource, UnspentOutputs};
 
 /// Every live outbound peer's mempool asked this often
@@ -113,7 +113,7 @@ impl PeerMempool {
         }
         match self.peers.transactions(ids.clone()).await {
             Ok(raws) => found.extend(ids.into_iter().zip(raws).filter_map(|(id, raw)| {
-                let checked = Unmined::decode_as(id.txid, raw?)
+                let checked = UnminedTxn::decode_as(id.txid, raw?)
                     .map_err(|cause| Refused::Malformed(cause.to_string()));
                 Some((id, checked))
             })),
@@ -124,10 +124,10 @@ impl PeerMempool {
 }
 
 /// One candidate's transaction, or why its bytes are none
-pub(crate) type Fetched = (PeerTxId, Result<Unmined, Refused>);
+pub(crate) type Fetched = (PeerTxId, Result<UnminedTxn, Refused>);
 
 /// One candidate with its fee, or why it is not admitted
-pub(crate) type Judged = (PeerTxId, Result<(Unmined, Zatoshis), Refused>);
+pub(crate) type Judged = (PeerTxId, Result<(UnminedTxn, Zatoshis), Refused>);
 
 /// Each candidate against `next`, `utxos` and `view`'s held transactions → it + its fee, or why
 /// not (`Refused::retried` = maybe a later round)
